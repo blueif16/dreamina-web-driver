@@ -46,5 +46,7 @@
     "video": 1,
     "default": 1
   },
-  "_max_running": "One queue per kind, each with its own running slot. On the unlimited plan Dreamina refused a second image while one ran (\"You can run up to 1 generation at a time with unlimited generations\") but took an image while a video ran. A new kind gets its own queue with the default."
+  "_max_running": "One queue per kind, each with its own running slot. On the unlimited plan Dreamina refused a second image while one ran (\"You can run up to 1 generation at a time with unlimited generations\") but took an image while a video ran. A new kind gets its own queue with the default.",
+  "lost_after_min": 10,
+  "_job_timeout_min": "Past job_timeout_min a task with Dreamina keeps waiting while Dreamina still reports it as generating (it holds that kind's slot on the site anyway). It is then checked once a minute and fails only when lost: the session page has not shown its record for lost_after_min minutes."
 }

@@ -38,5 +38,8 @@
   "ack_dialog_title": "Acknowledgment",
   "ack_agree": "Agree",
   "busy_text": "up to \\d+ generations? at a time",
-  "_busy_text": "Dreamina's refusal when a generation of that kind already runs on the unlimited plan; the job waits instead of failing."
+  "_busy_text": "Dreamina's refusal when a generation of that kind already runs on the unlimited plan; the job waits instead of failing.",
+  "dreamina_notice_text": "Too many people are generating[^\\n]*",
+  "common_error_text": "^common error$",
+  "_common_error_text": "Dreamina's refusal with no reason. Seen 2026-12-03 19:14 when no image of the queue was with Dreamina while the CLI was making pictures on the same account: the image slot was held outside the queue. The service treats it as a busy slot and retries once; a second one fails the task with reason common_error."
 }

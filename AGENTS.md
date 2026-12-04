@@ -58,6 +58,9 @@ id=$(./dw submit job.json); ./dw wait "$id" --timeout 1800         # the same, a
   generation per kind at a time. You may queue several jobs; they run in order within their kind. If Dreamina still
   refuses with "up to 1 generation at a time", the job goes back to its place and waits. That is normal: don't
   resubmit, cancel or report it as a failure.
+- Anything that generates on the same account outside the queue (Dreamina's CLI, a job started on the web page by
+  hand) takes that kind's slot. Don't run those beside the queue unless the person wants it; queued jobs of that kind
+  wait meanwhile.
 - A job's states are queued, submitting, waiting_on_dreamina, collecting, then done, or failed, not_free or
   cancelled. Every change is a line in `var/queue/events.jsonl`. After a restart, jobs Dreamina already has are
   collected, not sent again, so never resubmit a job because the service restarted.
@@ -90,7 +93,8 @@ id=$(./dw submit job.json); ./dw wait "$id" --timeout 1800         # the same, a
 | `Community Guidelines`, `violates` | Dreamina's filter refused the prompt or the output | Change the prompt. Don't resubmit it unchanged |
 | `not found`, `not offered`, `settings button`, `selectors.json` | The page changed, or the setting doesn't exist for that model | Send the person the error and `before_submit.png` / `after.png` |
 | `a browser that dw did not start answers on port` | Something else (another tool's Chrome, the person's browser) holds the port. dw left it alone | Don't close it. Set a free `port` in `config/local.json`, or ask the person |
-| `no result within N min` with a record id | Our timeout ran out; Dreamina may still finish it | `./dw queue retry <id>` collects it again (nothing is resubmitted) |
+| `reason: "common_error"` | Dreamina refused twice with "common error" and no reason. It has come when the kind's slot was held outside the queue | Check that nothing else generates on the account, then `./dw queue retry <id>` |
+| `lost:` in `error` | Past the timeout, Dreamina's session page stopped showing the job for 10 minutes. A job still generating is never failed for time | Look at the session page named in `next_action`; `./dw queue retry <id>` collects it again (nothing is resubmitted) |
 | `dw wait` exits 2 | Your wait timed out. The job may still be running | Run `./dw queue show <id>`; don't submit it again |
 
 Other screenshots in the job folder: `before_submit.png` is the page just before Generate, and `after.png` is the page

@@ -404,7 +404,11 @@ async function submitJob(page, job, outDir, log, othersRunning) {
       }
       for (const body of seen) {
         let d; try { d = JSON.parse(body); } catch { continue; }
-        if (d.ret !== '0') { const m = String(d.errmsg || d.ret); throw new JobError('the page refused the job: ' + m, { busy: new RegExp(SEL.busy_text, 'i').test(m), next: 'read the message; change the prompt or settings' }); }
+        if (d.ret !== '0') {
+          const m = String(d.errmsg || d.ret);
+          if (new RegExp(SEL.common_error_text, 'i').test(m)) throw new JobError('the page refused the job: ' + m, { reason: 'common_error', next: 'Dreamina gave no reason; the service retries once after the slot frees' });
+          throw new JobError('the page refused the job: ' + m, { busy: new RegExp(SEL.busy_text, 'i').test(m), next: 'read the message; change the prompt or settings' });
+        }
         hid = d.data?.aigc_data?.history_record_id || hid; submitId = d.data?.aigc_data?.task?.submit_id || submitId;
       }
     }
@@ -434,10 +438,11 @@ function progressOf(rec, depth = 0) {
 }
 async function collectJob(page, job, sub, outDir, beforeDownload) {
   const known = RECS.get(sub.history_record_id);
-  if (sub.workspace_url && /workspace=/.test(sub.workspace_url) && !(known && known.status === SEL.api.status_done && known.item_list?.length) && Date.now() - (sub._read || 0) > 15000) {
+  if (sub.workspace_url && /workspace=/.test(sub.workspace_url) && !(known && known.status === SEL.api.status_done && known.item_list?.length) && Date.now() - (sub._read || 0) > (sub._every || 15000)) {
     sub._read = Date.now(); await readSession(page, sub.workspace_url).catch(() => {});
   }
   const rec = RECS.get(sub.history_record_id);
+  if (rec) sub._seen = Date.now();
   if (!rec) return null;
   if (rec.status === SEL.api.status_failed) {
     fs.writeFileSync(path.join(outDir, 'last_record.json'), JSON.stringify(rec, null, 2));
@@ -606,10 +611,33 @@ async function serve(a) {
           const d = updateTask(t.id, x => { x.state = 'done'; x.outputs = files; x._note = `${files.length} file(s)`; x.seconds_with_dreamina = Math.round((Date.now() - Date.parse(x.dreamina.submitted_at)) / 1000); });
           if (d) writeResult(d); reads.delete(t.id); delete blocked[t.kind]; H.last_success = { time: now(), job: t.id }; log(`task ${t.id} done`); continue;
         }
+        if (sub._seen && (!t.dreamina.last_seen || Date.now() - Date.parse(t.dreamina.last_seen) > 60000)) updateTask(t.id, x => { if (x.dreamina) x.dreamina.last_seen = new Date(sub._seen).toISOString(); });
         if (Date.now() - Date.parse(t.dreamina.collect_from || t.dreamina.submitted_at) > SVC.job_timeout_min[t.kind] * 60000) {
-          await B.page.screenshot({ path: path.join(t.out_dir, 'after.png') }).catch(() => {});
-          fail(t.id, 'failed', new JobError(`no result within ${SVC.job_timeout_min[t.kind]} min (record ${hid}, Dreamina status ${rec?.status ?? '?'})`, { next: `Dreamina may still finish it: dw queue retry ${t.id} collects it again (it is not submitted again)` }));
-          reads.delete(t.id); delete blocked[t.kind];
+          // Past our timeout. While Dreamina still reports the record as generating it keeps the kind's slot on the
+          // site anyway, so the task keeps waiting (checked once a minute) and fails only when it is lost: the
+          // session page has not shown the record for lost_after_min. A status unchanged for a long time is not
+          // lost: one take sat at status 20 for over 40 min under Dreamina's "Too many people are generating".
+          sub._every = 60000;
+          const lastSeen = Date.parse(t.dreamina.last_seen || t.dreamina.submitted_at);
+          if (!rec && Date.now() - lastSeen > SVC.lost_after_min * 60000) {
+            await B.page.screenshot({ path: path.join(t.out_dir, 'after.png') }).catch(() => {});
+            fail(t.id, 'failed', new JobError(`lost: Dreamina's session page has not shown record ${hid} for ${SVC.lost_after_min} min`, { next: `look at the session ${t.dreamina.workspace_url || ''}; dw queue retry ${t.id} collects it again, or cancel it and add it again` }));
+            reads.delete(t.id); delete blocked[t.kind]; continue;
+          }
+          if (!t.dreamina.overdue) updateTask(t.id, x => { x.dreamina.overdue = now(); x._note = `past ${SVC.job_timeout_min[t.kind]} min; Dreamina still reports status ${rec?.status ?? '?'}, so it keeps waiting (checked once a minute)`; });
+          // Dreamina's own notice is drawn by the page, not in the session data: look at the session in a second tab
+          // every few minutes, without moving the working page.
+          if (t.dreamina.workspace_url && Date.now() - (sub._noticeAt || 0) > 300000) {
+            sub._noticeAt = Date.now();
+            const tab = await B.page.context().newPage().catch(() => null);
+            if (tab) {
+              try { await tab.goto(t.dreamina.workspace_url, { waitUntil: 'domcontentloaded', timeout: 30000 }); await sleep(6000);
+                const txt = await tab.evaluate(() => document.body.innerText).catch(() => '');
+                const m = txt.match(new RegExp(SEL.dreamina_notice_text, 'i')); const pr = txt.match(/(\d+)%\s*Dreaming/);
+                updateTask(t.id, x => { x.dreamina.notice = m ? m[0] : null; x.dreamina.page_progress = pr ? Number(pr[1]) : null; x.dreamina.notice_read = now(); });
+              } catch {} finally { await tab.close().catch(() => {}); }
+            }
+          }
         }
       } catch (e) {
         if (e instanceof JobError && e.retry) { log(`task ${t.id}: ${e.message}; trying again`); continue; }
@@ -641,6 +669,13 @@ async function serve(a) {
         H.last_error = { time: now(), job: t.id, msg: e.message.split('\n')[0] };
         if (e instanceof ForeignBrowser) { H.needs = e.message; updateTask(t.id, x => { x.state = 'queued'; x.attempts -= 1; x._note = 'waits: ' + e.message; }); }
         else if (e.reason === 'not_free') fail(t.id, 'not_free', e);
+        else if (e.reason === 'common_error' && !(t.common_error_retries >= 1)) {
+          // Dreamina's "common error" came only when the kind's slot was held outside this queue (19:14, while the CLI
+          // made pictures on the same account). Rule: wait as for a busy slot, then retry once; a second one fails.
+          blocked[t.kind] = Date.now() + 60000;
+          updateTask(t.id, x => { x.state = 'queued'; x.attempts -= 1; x.common_error_retries = (x.common_error_retries || 0) + 1; x.last_error = { at: now(), msg: e.message, reason: 'common_error' }; x._note = 'Dreamina said "common error"; retried once after the slot frees'; });
+          log(`task ${t.id}: common error; retried once after the slot frees`);
+        }
         else if (e.busy) { blocked[t.kind] = Date.now() + 60000; updateTask(t.id, x => { x.state = 'queued'; x.attempts -= 1; x._note = `waits: Dreamina runs one ${t.kind} at a time on the plan and one is running`; }); log(`task ${t.id} waits: ${e.message}`); }
         else if ((!(e instanceof JobError) || e.retry) && t.attempts <= SVC.retries) {
           updateTask(t.id, x => { x.state = 'queued'; x.last_error = { at: now(), msg: e.message.split('\n')[0] }; x._note = 'queued again after: ' + e.message.split('\n')[0]; });
@@ -715,7 +750,8 @@ function queueStatus() {
   for (const k of kinds) per[k] = { slots: slots(k),
     running: ts.filter(t => t.kind === k && ACTIVE.includes(t.state)).map(t => ({ id: t.id, stage: t.state, for: ago(t.updated),
       with_dreamina_for: t.dreamina?.submitted_at ? ago(t.dreamina.submitted_at) : null, record: t.dreamina?.history_record_id || null,
-      dreamina_status: t.dreamina?.status ?? null, progress: t.dreamina?.progress ?? null, cancel_asked: !!t.cancel_requested, prompt: (t.job.prompt || '').slice(0, 60) })),
+      dreamina_status: t.dreamina?.status ?? null, progress: t.dreamina?.progress ?? t.dreamina?.page_progress ?? null, overdue_since: t.dreamina?.overdue || null,
+      dreamina_notice: t.dreamina?.notice || null, notice_read: t.dreamina?.notice_read || null, last_seen: t.dreamina?.last_seen || null, cancel_asked: !!t.cancel_requested, prompt: (t.job.prompt || '').slice(0, 60) })),
     queued: queuedInOrder(k).map((t, i) => ({ n: i + 1, id: t.id, waiting: ago(t.created), note: t.changes?.[t.changes.length - 1]?.note || null, prompt: (t.job.prompt || '').slice(0, 60) })) };
   return { service: { alive: h.alive, pid: h.pid || null, mode: h.mode || null, signed_in: h.signed_in ?? null, needs: h.needs || null, last_error: h.last_error || null, last_success: h.last_success || null },
     kinds: per, counts };
@@ -726,7 +762,7 @@ function printStatus(s) {
   for (const [k, q] of Object.entries(s.kinds)) {
     console.log(`\n${k} (${q.slots} at a time)`);
     if (!q.running.length) console.log('  running: -');
-    for (const r of q.running) console.log(`  running: ${r.id}  ${r.stage} ${r.for}${r.with_dreamina_for ? `, with Dreamina ${r.with_dreamina_for}` : ''}${r.record ? `, record ${r.record}` : ''}${r.dreamina_status != null ? `, Dreamina status ${r.dreamina_status}` : ''}${r.progress != null ? `, ${r.progress}%` : ''}${r.cancel_asked ? ', CANCEL ASKED' : ''}\n           ${r.prompt}`);
+    for (const r of q.running) console.log(`  running: ${r.id}  ${r.stage} ${r.for}${r.with_dreamina_for ? `, Dreamina has held it ${r.with_dreamina_for}` : ''}${r.record ? `, record ${r.record}` : ''}${r.dreamina_status != null ? `, Dreamina status ${r.dreamina_status}` : ''}${r.progress != null ? `, ${r.progress}%` : ''}${r.overdue_since ? `, past our timeout ${ago(r.overdue_since)} ago, still waiting` : ''}${r.dreamina_notice ? `\n           Dreamina says: "${r.dreamina_notice}" (read ${ago(r.notice_read)} ago)` : ''}${r.cancel_asked ? ', CANCEL ASKED' : ''}\n           ${r.prompt}`);
     for (const q2 of q.queued) console.log(`  ${String(q2.n).padStart(3)}. ${q2.id}  waiting ${q2.waiting}  ${q2.prompt}`);
   }
   console.log('\ncounts: ' + Object.entries(s.counts).map(([k, n]) => `${k} ${n}`).join(', '));

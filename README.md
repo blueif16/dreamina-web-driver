@@ -113,12 +113,14 @@ id, every output with its size and SHA-1 hash, and when a job fails, the error a
 - Which settings your plan makes free depends on your account. When this was written it was GPT Image 2.5 at 1K
   Medium and Seedance 2.0 at 720P. If yours are different, change `defaults` in `service.json`.
 - Dreamina's unlimited plan makes an image and a video at the same time, but not two of the same kind. That's why
-  each kind has its own queue with one running slot (`max_running` in `service.json`). If Dreamina still says "You
-  can run up to 1 generation at a time with unlimited generations", for example because you started one by hand,
-  the job goes back to its place in its queue and waits. Nothing fails.
+  each kind has its own queue with one running slot (`max_running` in `service.json`). Anything else that generates
+  on the same account takes that slot too, such as Dreamina's CLI or a job you start on the website by hand. When
+  Dreamina refuses for that reason, the job goes back to its place in its queue and waits. Nothing fails.
 - Before some video jobs, Dreamina asks you to agree that you hold the rights to what you upload. By default the job
   stops there and saves a screenshot of the question. The service will only click Agree for you if you set
   `accept_upload_acknowledgment` to `true` in `config/local.json`.
+- A slow job doesn't fail just because it is taking long. While Dreamina still shows it as generating, the service
+  keeps waiting. It gives up only when the job has disappeared from its session page for 10 minutes.
 - Every job shows up in your Dreamina history, like one you started by hand.
 - Dreamina's content filter still applies. A refused output fails the job and `result.json` says why.
 
