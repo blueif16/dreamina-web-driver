@@ -24,16 +24,19 @@
     "seedance_2.0_fast": "Dreamina Seedance 2.0 Fast"
   },
   "api": {
-    "_note": "The page's own API answers the driver reads (it never calls them itself).",
+    "_note": "The page's own API answers the driver reads (it never calls them itself). history_any: answers whose address matches are scanned for Dreamina records (history_record_id, status, item_list); opening a job's session (its workspace URL) makes the page fetch get_asset_list for it.",
     "generate": "aigc_draft/generate",
     "history": "get_history_by_ids",
     "status_failed": 30,
-    "status_done": 50
+    "status_done": 50,
+    "history_any": "get_history_by_ids|get_asset_list"
   },
   "duration_popover": ".lv-popover-inner-content",
   "duration_popover_text": "Total duration",
   "duration_slider": "[role=\"slider\"][aria-label=\"Duration\"]",
   "reference_remove": "[aria-label^=\"Remove\"]",
   "ack_dialog_title": "Acknowledgment",
-  "ack_agree": "Agree"
+  "ack_agree": "Agree",
+  "busy_text": "up to \\d+ generations? at a time",
+  "_busy_text": "Dreamina's refusal when a generation of that kind already runs on the unlimited plan; the job waits instead of failing."
 }

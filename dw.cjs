@@ -9,8 +9,10 @@ Setup once per machine (README.md, "Setup"):
   dw signin                      open the one visible window for the person to sign in (waits at most 10 min)
 
 Service (one copy per machine, runs in the background, headless):
-  dw serve [--dry-run]           start the service: headless Chrome up, queue worked one job at a time
-  dw stop                        ask the service to stop after the running job (closes its browser)
+  dw serve [--dry-run]           start the service: headless Chrome up; it submits queued jobs one at a time and
+                                 collects each result when Dreamina finishes it (one running job per kind)
+  dw stop                        ask the service to stop after the job it is submitting (closes its browser; jobs
+                                 already with Dreamina are collected on the next start)
   dw status [<id>]               service health, or one job's state and result
 
 Jobs (what agents do):
@@ -111,14 +113,14 @@ function ensureQueue() { for (const d of [Q.inbox, Q.running, Q.outbox, Q.done, 
 async function cdpVersion() {
   try { const r = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(3000) }); return await r.json(); } catch { return null; }
 }
-// Ownership of the browser on the port. dw records the browser it starts (its DevTools id from /json/version) in
-// <queue_dir>/browser.json and drives, closes or attaches to a browser only when the id matches: anything else on the
-// port (another tool's Chrome, the person's own browser) is never touched. The check is one read of /json/version.
+// Ownership of the browser on the port. dw records the browser it starts
+// (its DevTools id from /json/version) in <queue_dir>/browser.json and drives, closes or attaches to a browser only
+// when the id matches: anything else on the port (another tool's Chrome, the person's own browser) is never touched.
 class ForeignBrowser extends Error {}
 const wsPath = v => { try { return new URL(v.webSocketDebuggerUrl).pathname; } catch { return null; } };
 function isOwn(v) { const m = readJson(Q.browser); return !!(v && m && m.port === L.port && m.ws_path && m.ws_path === wsPath(v)); }
 const FOREIGN = () => `a browser that dw did not start answers on port ${L.port}; dw will not drive, close or attach to it. If it is this tool's own Chrome left from an older run, close it; otherwise set a free port in config/local.json`;
-class JobError extends Error { constructor(msg, { retry = false, next = '', reason = null, price = null } = {}) { super(msg); this.retry = retry; this.next = next; this.reason = reason; this.price = price; } }
+class JobError extends Error { constructor(msg, { retry = false, next = '', reason = null, price = null, busy = false } = {}) { super(msg); this.retry = retry; this.next = next; this.reason = reason; this.price = price; this.busy = busy; } }
 
 // ---------- the browser ----------
 function chromeArgs(headless, url) {
@@ -310,9 +312,30 @@ function extractMedia(items, kind) {
   return out;
 }
 
-async function runJob(page, job, outDir, log) {
+// Dreamina's own records, as the page receives them in its history answers (the driver only listens). Kept by
+// history_record_id, so a job submitted earlier is collected whatever the page shows now.
+const RECS = new Map();
+function scanRecords(o, depth = 0) {
+  if (!o || typeof o !== 'object' || depth > 8) return;
+  if (o.history_record_id && o.status !== undefined) {
+    const prev = RECS.get(o.history_record_id);
+    const prevDone = prev && prev.status === SEL.api.status_done && prev.item_list?.length;
+    if (!prevDone || (o.status === SEL.api.status_done && o.item_list?.length)) RECS.set(o.history_record_id, o);
+  }
+  for (const v of Array.isArray(o) ? o : Object.values(o)) if (v && typeof v === 'object') scanRecords(v, depth + 1);
+}
+function watchPage(page) {
+  if (page.__dwWatch) return; page.__dwWatch = true;
+  page.on('response', async r => {
+    if (!new RegExp(SEL.api.history_any).test(r.url())) return;
+    try { scanRecords(JSON.parse(await r.text())); } catch {}
+  });
+}
+
+// Step 1 of a job: set the page up, run the free check, press Generate and take Dreamina's record id. The page is
+// then free for the next job; step 2 (collectJob) picks the result up by that id.
+async function submitJob(page, job, outDir, log, othersRunning) {
   const s = settingsFor(job);
-  const t0 = Date.now();
   const allow = SVC.defaults[job.kind].duration_allowance;
   if (job.kind === 'video' && allow) {
     const n = Number(s.duration.replace(/s$/, ''));
@@ -335,12 +358,6 @@ async function runJob(page, job, outDir, log) {
   const used = { settings_button: (await gen.locator('button').filter({ visible: true }).filter({ hasText: new RegExp(SEL.settings_button_text) }).first().innerText().catch(() => '')).replace(/\s+/g, ' ').trim() };
   if (job.kind === 'video') used.duration = (await gen.locator('button').filter({ visible: true }).filter({ hasText: new RegExp(SEL.duration_button_text) }).first().innerText().catch(() => '')).trim();
   if (job.kind === 'video' && used.duration !== s.duration) throw new JobError(`the page shows duration ${used.duration}, not ${s.duration}; nothing was submitted`, { retry: true });
-  // Follow the job in the page's own API answers (the page polls them; the driver only listens).
-  const seen = [];
-  const onResp = async r => {
-    const u = r.url(); if (!u.includes(SEL.api.generate) && !u.includes(SEL.api.history)) return;
-    try { seen.push({ url: u, t: Date.now(), body: await r.text() }); } catch {}
-  };
   // The free check, on the screen, for this exact job (after model, settings and references): the plan's switch
   // must be on and the price shown must be 0. Otherwise nothing is submitted and an agent steps in.
   const price = await readPrice(page);
@@ -349,49 +366,72 @@ async function runJob(page, job, outDir, log) {
     throw new JobError(`not_free: the page shows ${price.switch_on ? 'the Unlimited switch on' : price.switch_shown ? 'the Unlimited switch off' : 'no Unlimited switch'} and price ${price.text || '?'} for this job; nothing was submitted`,
       { reason: 'not_free', price, next: 'an agent steps in: look at not_free.png; change the settings to ones the plan covers, or set "unlimited": false to spend credits' });
   }
+  const seen = [];
+  const onResp = async r => { if (!r.url().includes(SEL.api.generate)) return; try { seen.push(await r.text()); } catch {} };
   page.on('response', onResp);
   await page.screenshot({ path: path.join(outDir, 'before_submit.png') }).catch(() => {});
-  const submitAt = Date.now();
-  await gen.locator(SEL.submit).filter({ visible: true }).first().click();
-  log(`submitted (${s.model}, ${JSON.stringify(s)})`);
-  let hid = null, submitId = null, rec = null, media = [];
-  const limit = SVC.job_timeout_min[job.kind] * 60000;
+  const btn = gen.locator(SEL.submit).filter({ visible: true }).first();
+  // A page that will not take another generation while one runs: the job waits for a running one to finish.
+  if (othersRunning && await btn.isDisabled().catch(() => false)) { page.off('response', onResp); throw new JobError('Generate is not available while other jobs run', { busy: true }); }
+  await btn.click({ timeout: 10000 });
+  log(`Generate pressed (${s.model}, ${JSON.stringify(s)})`);
+  let hid = null, submitId = null, acked = false;
+  const end = Date.now() + 90000;
   try {
-    while (Date.now() - submitAt < limit) {
-      await sleep(4000);
-      // Dreamina asks the account holder to acknowledge terms for uploaded materials before a job with references
-      // runs. Accepting is the person's choice: the driver clicks Agree only if config/local.json says they agreed.
+    while (Date.now() < end && !hid) {
+      await sleep(1500);
+      // Dreamina asks the account holder to acknowledge terms for uploaded materials before a Seedance job runs.
+      // Accepting is the person's choice: the driver clicks Agree only if config/local.json says they agreed.
       const ack = page.getByText(SEL.ack_dialog_title, { exact: true }).filter({ visible: true }).first();
-      if (!hid && await ack.count()) {
+      if (!acked && await ack.count()) {
         if (!L.accept_upload_acknowledgment) {
           await page.screenshot({ path: path.join(outDir, 'acknowledgment.png') }).catch(() => {});
           throw new JobError('Dreamina asks the account holder to agree to its terms for uploaded materials (Acknowledgment dialog); nothing was generated',
-            { next: 'the person reads acknowledgment.png and either agrees once in the visible window (dw stop, dw signin, upload a reference in AI Video, click Agree) or, as the account holder\'s own decision, sets accept_upload_acknowledgment true in config/local.json' });
+            { next: 'the person reads acknowledgment.png and either agrees once in the visible window or, as the account holder\'s own decision, sets accept_upload_acknowledgment true in config/local.json' });
         }
-        await page.getByRole('button', { name: SEL.ack_agree, exact: true }).filter({ visible: true }).first().click();
-        log('clicked Agree on the uploaded-materials acknowledgment (config/local.json allows it)');
+        await page.getByRole('button', { name: SEL.ack_agree, exact: true }).filter({ visible: true }).first().click({ timeout: 5000 }).catch(() => {});
+        acked = true; log('clicked Agree on the uploaded-materials acknowledgment (config/local.json allows it)');
       }
-      for (const j of seen) {
-        let d; try { d = JSON.parse(j.body); } catch { continue; }
-        if (j.url.includes(SEL.api.generate)) {
-          if (d.ret !== '0') throw new JobError('the page refused the job: ' + (d.errmsg || d.ret), { next: 'read the message; change the prompt or settings' });
-          hid = d.data?.aigc_data?.history_record_id || hid; submitId = d.data?.aigc_data?.task?.submit_id || submitId;
-        }
-        if (j.url.includes(SEL.api.history) && hid && d.data) for (const r of Object.values(d.data)) if (r && r.history_record_id === hid) rec = r;
+      for (const body of seen) {
+        let d; try { d = JSON.parse(body); } catch { continue; }
+        if (d.ret !== '0') { const m = String(d.errmsg || d.ret); throw new JobError('the page refused the job: ' + m, { busy: new RegExp(SEL.busy_text, 'i').test(m), next: 'read the message; change the prompt or settings' }); }
+        hid = d.data?.aigc_data?.history_record_id || hid; submitId = d.data?.aigc_data?.task?.submit_id || submitId;
       }
-      if (rec && rec.status === SEL.api.status_failed) {
-        const msg = await page.getByText(new RegExp(SEL.fail_text, 'i')).first().innerText().catch(() => '');
-        throw new JobError('Dreamina failed the job: ' + (rec.fail_msg || msg || 'status ' + rec.status),
-          { next: /violat|guideline/i.test(msg) ? 'the output filter refused it: change the prompt (an unclothed human figure was refused on 2026-12-03)' : 'retry once, then change the prompt' });
-      }
-      if (rec && rec.item_list?.length && rec.status === SEL.api.status_done) { media = extractMedia(rec.item_list, job.kind); if (media.length) break; }
     }
   } finally { page.off('response', onResp); }
-  await page.screenshot({ path: path.join(outDir, 'after.png') }).catch(() => {});
-  if (!media.length) {
-    fs.writeFileSync(path.join(outDir, 'last_record.json'), JSON.stringify(rec || {}, null, 2));
-    throw new JobError(`no result within ${SVC.job_timeout_min[job.kind]} min (history ${hid}, status ${rec?.status})`, { retry: true, next: 'the service retries; if it keeps failing, look at after.png and last_record.json' });
+  if (!hid) throw new JobError('the page gave no record id after Generate', { retry: true, busy: !!othersRunning });
+  return { settings: s, page_used: used, price_at_submit: price, unlimited_offered: unl.offered, unlimited_used: unl.on,
+    history_record_id: hid, submit_id: submitId, workspace_url: page.url(), toolbar_at_submit: toolbar, submitted_at: now() };
+}
+
+// A job's own session page (its workspace URL) carries its records in the page's embedded data; read without
+// navigating, so the browser stays free for submitting.
+async function readSession(page, url) {
+  const t = await (await page.request.get(url, { timeout: 30000 })).text();
+  for (const m of t.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) {
+    const c = m[1].trim(); if (!c.includes('history_record_id')) continue;
+    let j = null; try { j = JSON.parse(c); } catch { const k = c.indexOf('{'); try { j = JSON.parse(c.slice(k).replace(/;?\s*$/, '')); } catch {} }
+    if (j) scanRecords(j);
   }
+}
+
+// Step 2: null while Dreamina still works on it; the files once it is done; a JobError if Dreamina failed it.
+async function collectJob(page, job, sub, outDir) {
+  const known = RECS.get(sub.history_record_id);
+  if (sub.workspace_url && /workspace=/.test(sub.workspace_url) && !(known && known.status === SEL.api.status_done && known.item_list?.length) && Date.now() - (sub._read || 0) > 15000) {
+    sub._read = Date.now(); await readSession(page, sub.workspace_url).catch(() => {});
+  }
+  const rec = RECS.get(sub.history_record_id);
+  if (!rec) return null;
+  if (rec.status === SEL.api.status_failed) {
+    fs.writeFileSync(path.join(outDir, 'last_record.json'), JSON.stringify(rec, null, 2));
+    const msg = String(rec.fail_msg || rec.fail_code || 'status ' + rec.status);
+    throw new JobError('Dreamina failed the job: ' + msg,
+      { next: /violat|guideline|sensitive|risk/i.test(msg) ? 'the output filter refused it: change the prompt (an unclothed human figure was refused on 2026-12-03)' : 'retry once, then change the prompt' });
+  }
+  if (rec.status !== SEL.api.status_done || !rec.item_list?.length) return null;
+  const media = extractMedia(rec.item_list, job.kind);
+  if (!media.length) return null;
   const files = [];
   for (const [i, m] of media.entries()) {
     const r = await page.request.get(m.url);
@@ -402,8 +442,7 @@ async function runJob(page, job, outDir, log) {
     fs.writeFileSync(f, await r.body());
     files.push({ file: f, bytes: fs.statSync(f).size, sha1: sha1(f), width: m.w, height: m.h, from: m.key });
   }
-  return { settings: s, page_used: used, price_at_submit: price, unlimited_offered: unl.offered, unlimited_used: unl.on, history_record_id: hid, submit_id: submitId,
-    toolbar_at_submit: toolbar, outputs: files, seconds: Math.round((Date.now() - t0) / 1000) };
+  return files;
 }
 
 // ---------- the service ----------
@@ -415,9 +454,11 @@ async function serve(a) {
   { const v = await cdpVersion(); if (v && !isOwn(v)) { console.error('dw: ' + FOREIGN()); return 1; } }
   writeJson(Q.lock, { pid: process.pid, started: now() });
   try { fs.unlinkSync(Q.stop); } catch {}
-  const H = { alive: true, pid: process.pid, started: now(), mode: 'none', signed_in: null, queue_length: 0, running: null,
+  const H = { alive: true, pid: process.pid, started: now(), mode: 'none', signed_in: null, queue_length: 0, running: null, waiting_on_dreamina: [],
     last_error: null, last_success: null, needs: null, updated: now() };
-  const beat = () => { H.updated = now(); H.queue_length = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).length; writeJson(Q.health, H); };
+  const pending = new Map();   // id -> { f, runFile, job, outDir, sub, attempt, started }
+  const beat = () => { H.updated = now(); H.queue_length = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).length;
+    H.waiting_on_dreamina = [...pending].map(([id, p]) => ({ id, kind: p.job.kind, history_record_id: p.sub.history_record_id, submitted: p.sub.submitted_at })); writeJson(Q.health, H); };
   const timer = setInterval(beat, SVC.health_every_s * 1000); beat();
   const log = m => { const line = `${now()} ${m}`; console.log(line); fs.appendFileSync(path.join(Q.root, 'serve.log'), line + '\n'); };
   let B = null;
@@ -433,7 +474,7 @@ async function serve(a) {
     await closeChrome();
     if (!ok) { H.needs = `not signed in after ${SVC.signin_wait_min} min; run dw signin`; H.mode = 'none'; throw new Error('not signed in'); }
     H.needs = null; log('signed in; back to headless');
-    await startChrome(true); B = await connect(); H.mode = 'headless'; H.signed_in = await openHome(B.page, 'image');
+    await startChrome(true); B = await connect(); watchPage(B.page); H.mode = 'headless'; H.signed_in = await openHome(B.page, 'image');
   }
   async function up() {
     if (B && B.browser.isConnected()) return B;
@@ -441,55 +482,91 @@ async function serve(a) {
     const v = await cdpVersion();
     if (v && !/Headless/.test(v['User-Agent'] || '')) { log('a visible window holds the profile; closing it for headless'); await closeChrome(); }
     if (!(await cdpVersion())) { log('starting headless Chrome'); await startChrome(true); }
-    B = await connect(); H.mode = B.headless ? 'headless' : 'visible';
+    B = await connect(); watchPage(B.page); H.mode = B.headless ? 'headless' : 'visible';
     B.browser.on('disconnected', () => { log('browser disconnected'); B = null; });
     H.signed_in = await openHome(B.page, 'image');
     if (!H.signed_in) await signInFlow();
     return B;
   }
-  log(`service up (pid ${process.pid}), queue ${Q.root}`);
-  // Resume: a job left in running/ by a service that died goes back to the front of the queue.
-  for (const f of fs.readdirSync(Q.running).filter(f => f.endsWith('.json'))) { fs.renameSync(path.join(Q.running, f), path.join(Q.inbox, f)); log(`resumed ${f}`); }
-  while (!fs.existsSync(Q.stop)) {
-    const next = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).map(f => ({ f, t: fs.statSync(path.join(Q.inbox, f)).mtimeMs })).sort((x, y) => x.t - y.t)[0];
-    if (!next) {
-      try { await up(); } catch (e) { H.last_error = { time: now(), msg: e.message }; if (e instanceof ForeignBrowser) H.needs = e.message; log('browser: ' + e.message); await sleep(15000); }
-      await sleep(3000); continue;
+  const baseOf = async (id, job) => ({ id, kind: job.kind, job, prompt: job.prompt,
+    inputs: [...(job.refs || []), ...(job.ref_images || []), ...(job.ref_videos || [])].map(f => ({ file: f, sha1: fs.existsSync(f) ? sha1(f) : null })),
+    tool: { driver: 'dreamina-web-driver', page: SEL.home, browser: (await cdpVersion())?.Browser || null, mode: H.mode }, finished: now() });
+  async function finish(id, f, runFile, job, outDir, ok, extra, err) {
+    const base = await baseOf(id, job);
+    if (ok) {
+      writeJson(path.join(outDir, 'result.json'), { ...base, pass: true, ...extra, next_action: null });
+      fs.renameSync(runFile, path.join(Q.done, f)); H.last_success = { time: now(), job: id }; log(`job ${id} done`);
+    } else {
+      writeJson(path.join(outDir, 'result.json'), { ...base, pass: false, ...(extra || {}), reason: err?.reason || null, price_read: err?.price || null, error: err?.message.split('\n')[0], next_action: err?.next || 'look at serve.log and the screenshots in this folder' });
+      fs.renameSync(runFile, path.join(Q.failed, f)); log(`job ${id} failed`);
     }
-    const id = next.f.replace(/\.json$/, '');
-    const runFile = path.join(Q.running, next.f);
-    fs.renameSync(path.join(Q.inbox, next.f), runFile);
-    const job = readJson(runFile);
-    const outDir = path.join(Q.outbox, id); fs.mkdirSync(outDir, { recursive: true });
-    let result = null, lastErr = null;
-    for (let attempt = 1; attempt <= SVC.retries + 1 && !result; attempt++) {
+    pending.delete(id); delete blocked[job.kind]; beat();
+  }
+  const requeue = (runFile, f, job, t) => { writeJson(runFile, job); const to = path.join(Q.inbox, f); fs.renameSync(runFile, to); if (t) fs.utimesSync(to, t / 1000, t / 1000); };   // t keeps its place in the queue
+  log(`service up (pid ${process.pid}), queue ${Q.root}`);
+  // Resume: a job already submitted (its Dreamina record id is in its file) is collected, not submitted again; a job
+  // that had not reached Generate goes back to the front of the queue.
+  for (const f of fs.readdirSync(Q.running).filter(f => f.endsWith('.json'))) {
+    const runFile = path.join(Q.running, f), job = readJson(runFile), id = f.replace(/\.json$/, '');
+    if (job?._dreamina?.history_record_id) { pending.set(id, { f, runFile, job, outDir: path.join(Q.outbox, id), sub: job._dreamina, attempt: job._attempt || 1, started: Date.parse(job._dreamina.submitted_at) }); log(`resumed ${f}: collecting ${job._dreamina.history_record_id}`); }
+    else { fs.renameSync(runFile, path.join(Q.inbox, f)); log(`resumed ${f}: back in the queue`); }
+  }
+  // The plan runs one unlimited generation of a kind at a time ("You can run up to 1 generation at a time with
+  // unlimited generations"; an image ran beside a video). A refused kind waits until one of its jobs finishes, or a
+  // minute when the running one is not ours (submitted before a restart, or by hand).
+  const blocked = {}, lastRefresh0 = Date.now();
+  let lastRefresh = lastRefresh0, refreshTurn = 0;
+  while (!fs.existsSync(Q.stop)) {
+    try { await up(); } catch (e) { H.last_error = { time: now(), msg: e.message }; if (e instanceof ForeignBrowser) H.needs = e.message; log('browser: ' + e.message); await sleep(15000); continue; }
+    // 1. Collect whatever Dreamina has finished.
+    for (const [id, p] of [...pending]) {
+      try {
+        const files = await collectJob(B.page, p.job, p.sub, p.outDir);
+        if (files) { await finish(id, p.f, p.runFile, p.job, p.outDir, true, { ...p.sub, outputs: files, seconds: Math.round((Date.now() - p.started) / 1000) }); continue; }
+        if (Date.now() - Date.parse(p.sub.collect_from || p.sub.submitted_at) > SVC.job_timeout_min[p.job.kind] * 60000) {
+          await B.page.screenshot({ path: path.join(p.outDir, 'after.png') }).catch(() => {});
+          if (p.attempt <= SVC.retries) { delete p.job._dreamina; p.job._attempt = p.attempt + 1; requeue(p.runFile, p.f, p.job); pending.delete(id); log(`job ${id}: no result within ${SVC.job_timeout_min[p.job.kind]} min; queued again`); }
+          else await finish(id, p.f, p.runFile, p.job, p.outDir, false, p.sub, new JobError(`no result within ${SVC.job_timeout_min[p.job.kind]} min (record ${p.sub.history_record_id})`, { next: 'look at after.png; Dreamina may be busy ("Too many people are generating")' }));
+        }
+      } catch (e) {
+        H.last_error = { time: now(), job: id, msg: e.message.split('\n')[0] };
+        if (e instanceof JobError && e.retry && p.attempt <= SVC.retries) { log(`job ${id}: ${e.message}; trying the download again`); continue; }
+        await finish(id, p.f, p.runFile, p.job, p.outDir, false, p.sub, e);
+      }
+    }
+    // 2. Submit the oldest queued job whose kind the page takes now.
+    for (const k of Object.keys(blocked)) if (Date.now() > blocked[k]) delete blocked[k];
+    const next = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).map(f => ({ f, t: fs.statSync(path.join(Q.inbox, f)).mtimeMs, kind: readJson(path.join(Q.inbox, f))?.kind }))
+      .filter(x => !blocked[x.kind]).sort((x, y) => x.t - y.t)[0];
+    if (next) {
+      const id = next.f.replace(/\.json$/, '');
+      const runFile = path.join(Q.running, next.f);
+      fs.renameSync(path.join(Q.inbox, next.f), runFile);
+      const job = readJson(runFile);
+      const attempt = job._attempt || 1;
+      const outDir = path.join(Q.outbox, id); fs.mkdirSync(outDir, { recursive: true });
       H.running = { id, kind: job.kind, attempt, started: now() }; beat();
       log(`job ${id} (${job.kind}) attempt ${attempt}`);
       try {
-        await up();
-        const stuck = SVC.job_timeout_min[job.kind] * 60000 + 120000;
-        result = await Promise.race([runJob(B.page, job, outDir, m => log(`job ${id}: ${m}`)),
-          sleep(stuck).then(() => { throw new JobError('job stuck', { retry: true }); })]);
+        const sub = await Promise.race([submitJob(B.page, job, outDir, m => log(`job ${id}: ${m}`), pending.size),
+          sleep(300000).then(() => { throw new JobError('stuck before Generate', { retry: true }); })]);
+        job._dreamina = sub; job._attempt = attempt; writeJson(runFile, job);
+        pending.set(id, { f: next.f, runFile, job, outDir, sub, attempt, started: Date.now() });
+        log(`job ${id}: submitted, record ${sub.history_record_id}; the page is free for the next job`);
       } catch (e) {
-        lastErr = e; log(`job ${id} attempt ${attempt} failed: ${e.message.split('\n')[0]}`);
+        log(`job ${id} attempt ${attempt} failed: ${e.message.split('\n')[0]}`);
         H.last_error = { time: now(), job: id, msg: e.message.split('\n')[0] };
-        if (e instanceof ForeignBrowser) { H.needs = e.message; break; }
-        if (!(e instanceof JobError) || e.retry) { await drop(); await closeChrome().catch(() => {}); } else break;
+        if (e instanceof ForeignBrowser) { H.needs = e.message; requeue(runFile, next.f, job, next.t); }
+        else if (e.busy) { delete job._attempt; requeue(runFile, next.f, job, next.t); blocked[job.kind] = Date.now() + 60000; log(`job ${id} waits: the plan runs one ${job.kind} at a time and one is running`); }
+        else if ((!(e instanceof JobError) || e.retry) && attempt <= SVC.retries) { job._attempt = attempt + 1; requeue(runFile, next.f, job, next.t); if (!(e instanceof JobError)) { await drop(); await closeChrome().catch(() => {}); } }
+        else await finish(id, next.f, runFile, job, outDir, false, null, e);
       }
+      H.running = null; beat();
+      continue;
     }
-    const base = { id, kind: job.kind, job, prompt: job.prompt,
-      inputs: [...(job.refs || []), ...(job.ref_images || []), ...(job.ref_videos || [])].map(f => ({ file: f, sha1: fs.existsSync(f) ? sha1(f) : null })),
-      tool: { driver: 'dreamina-web-driver', page: SEL.home, browser: (await cdpVersion())?.Browser || null, mode: H.mode }, finished: now() };
-    if (result) {
-      writeJson(path.join(outDir, 'result.json'), { ...base, pass: true, ...result, next_action: null });
-      fs.renameSync(runFile, path.join(Q.done, next.f)); H.last_success = { time: now(), job: id }; log(`job ${id} done`);
-    } else {
-      writeJson(path.join(outDir, 'result.json'), { ...base, pass: false, reason: lastErr?.reason || null, price_read: lastErr?.price || null, error: lastErr?.message.split('\n')[0], next_action: lastErr?.next || 'look at serve.log and the screenshots in this folder' });
-      fs.renameSync(runFile, path.join(Q.failed, next.f)); log(`job ${id} failed`);
-    }
-    H.running = null; beat();
+    await sleep(3000);
   }
-  log('stop asked; closing'); await drop(); await closeChrome();
+  log(`stop asked; closing (${pending.size} job(s) still with Dreamina stay in running/ and are collected on the next start)`); await drop(); await closeChrome();
   clearInterval(timer); H.alive = false; H.mode = 'none'; beat();
   try { fs.unlinkSync(Q.lock); } catch {}
   try { fs.unlinkSync(Q.stop); } catch {}
@@ -624,7 +701,7 @@ async function main() {
   const cmd = a._[0];
   if (!cmd || a.help || cmd === 'help') { console.log(HELP); return cmd || a.help ? 0 : 2; }
   if (cmd === 'serve') return await serve(a);
-  if (cmd === 'stop') { ensureQueue(); fs.writeFileSync(Q.stop, now()); console.log('stop asked; the service ends after the running job'); return 0; }
+  if (cmd === 'stop') { ensureQueue(); fs.writeFileSync(Q.stop, now()); console.log('stop asked; the service ends after the job it is submitting (jobs already with Dreamina are collected on the next start)'); return 0; }
   if (cmd === 'doctor') return await doctor();
   if (cmd === 'signin') return await signin();
   if (cmd === 'status') {

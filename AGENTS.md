@@ -51,8 +51,12 @@ id=$(./dw submit job.json); ./dw wait "$id" --timeout 1800         # the same, a
 
 - Read `result.json` (in `--out`, or in `var/queue/outbox/<id>/`). `pass` tells you whether it worked, `outputs`
   lists the files, and on failure `error`, `reason` and `next_action` tell you what to do.
-- Submit one job and wait for it before you submit the next, unless the person asked for a batch. The service runs
-  one at a time anyway.
+- You may queue several jobs. The service submits them in order and collects each result when Dreamina finishes it.
+  Dreamina's unlimited plan runs one generation per kind at a time (one image and one video together, never two
+  videos). When Dreamina refuses with "up to 1 generation at a time", the job goes back to its place in the queue
+  and only that kind waits. That is normal: don't resubmit it, cancel it or treat it as a failure.
+- A job Dreamina has accepted shows under `waiting_on_dreamina` in `./dw status`. After a restart such jobs are
+  collected, not sent again, so never resubmit a job just because the service restarted.
 - Use `--dry-run` to see the settings a job would use without sending it.
 - A video's duration must be 4 to 15 seconds.
 
@@ -87,6 +91,7 @@ at the end. The service log is `var/queue/serve.log`.
 
 ## Stopping
 
-`./dw stop` stops the service after the running job and closes its Chrome. Don't kill the process or Chrome unless
+`./dw stop` stops the service after the job it is submitting and closes its Chrome. Jobs Dreamina already has stay
+in `var/queue/running/` and are collected on the next `dw serve`. Don't kill the process or Chrome unless
 `dw stop` has had a few minutes and `dw status` still shows it alive. To wait for it to end, poll `./dw status` until
 `alive` is false. Don't loop on `pgrep -f dw`, because that also matches your own shell.

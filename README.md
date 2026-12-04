@@ -19,10 +19,15 @@ for yourself. If you use it, the risk to your account is yours.
 A background service (`dw serve`) starts Chrome without a window, on a Chrome profile that only this tool uses. You
 sign in to Dreamina in that profile once, by hand, and the profile remembers it.
 
-Jobs go into a queue folder, and the service runs them one at a time. For each job it opens the Dreamina page, picks
-the model and the settings, attaches your reference files and types the prompt. Then it clicks Generate and waits
-until the page shows the result. It downloads the files and writes a `result.json` next to them. It never calls
-Dreamina's API on its own; it only reads the responses the page itself receives.
+Jobs go into a queue folder. The service takes them in order and handles each one in two steps. First it opens the
+Dreamina page, picks the model and the settings, attaches your reference files, types the prompt and clicks
+Generate. Dreamina answers with a record id, which the service saves in the job's file, and the page is free again
+for the next job. Then, while Dreamina works, the service checks on each waiting job by loading that job's own
+session page and reading the result from it. When the result is there, it downloads the files and writes a
+`result.json` next to them. It never calls Dreamina's API on its own; it only reads what the page itself receives.
+
+If the service stops or restarts in the middle, jobs that Dreamina already has are collected when it starts again.
+They aren't sent a second time. `dw status` lists them under `waiting_on_dreamina`.
 
 Before it clicks Generate, the service checks that the job will be free. The page's "Unlimited" switch has to be on
 and the price has to read 0. If either check fails, nothing is sent and the job fails with `not_free`. You can spend
@@ -54,7 +59,7 @@ should work on Windows, WSL and Linux. On WSL2 with Chrome on Windows, WSL has t
 | `dw doctor` | Checks Node, the config, Chrome, Playwright, the profile, the queue, the service, your sign-in, and whether your plan makes the default settings free |
 | `dw signin` | Opens a Chrome window so you can sign in (it waits up to 10 minutes) |
 | `dw serve` | Starts the service. Only one copy can run |
-| `dw stop` | Stops the service after the job it is running |
+| `dw stop` | Stops the service after the job it is submitting. Jobs Dreamina already has are collected on the next start |
 | `dw status [id]` | Shows the service's health, or the state of one job |
 | `dw submit job.json` | Adds a job to the queue and prints its id. The same job submitted twice gets the same id |
 | `dw wait id` | Waits for a job. Exits 0 when it is done, 1 when it failed and 2 on timeout |
@@ -96,7 +101,9 @@ id, every output with its size and SHA-1 hash, and when a job fails, the error a
   page, the jobs fail until that file is updated.
 - Which settings your plan makes free depends on your account. When this was written it was GPT Image 2.5 at 1K
   Medium and Seedance 2.0 at 720P. If yours are different, change `defaults` in `service.json`.
-- It runs one job at a time, because the website's unlimited offer allows one generation at a time.
+- The unlimited plan runs one generation of each kind at a time, so an image can be made while a video is still
+  generating, but not two videos. When Dreamina says "You can run up to 1 generation at a time with unlimited
+  generations", the job goes back to its place in the queue and only jobs of that kind wait. Nothing fails.
 - Before some video jobs, Dreamina asks you to agree that you hold the rights to what you upload. By default the job
   stops there and saves a screenshot of the question. The service will only click Agree for you if you set
   `accept_upload_acknowledgment` to `true` in `config/local.json`.
