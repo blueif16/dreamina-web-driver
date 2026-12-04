@@ -1,0 +1,39 @@
+{
+  "_note": "Every page-specific selector and text of dreamina.capcut.com, learned from the live page on 2026-12-03. When the page changes, fix it here only.",
+  "home": "https://dreamina.capcut.com/ai-tool/home",
+  "host": "dreamina.capcut.com",
+  "signed_in": "[aria-label=\"Profile\"], [data-testid=\"canvas-user-menu-trigger\"]",
+  "signed_out_text": "Sign in to start creating",
+  "generator": "[data-testid=\"dreamina.generator\"]",
+  "submit": "[data-testid=\"dreamina.generator.submit\"]",
+  "prompt": "[role=\"textbox\"][aria-label=\"Prompt\"]",
+  "model_button": "[aria-label=\"Model\"]",
+  "model_search_placeholder": "Search models",
+  "popover": ".lv-trigger, [class*=popover], [role=listbox]",
+  "upload_area": "[aria-label=\"Upload references\"], [aria-label=\"Reference\"]",
+  "file_input": "input[type=\"file\"]",
+  "unlimited_switch": "button[role=\"switch\"][aria-label=\"Unlimited\"]",
+  "settings_button_text": "(\\d+:\\d+|Auto)\\s*\\d+[PK]",
+  "duration_button_text": "^\\s*\\d+s\\s*$",
+  "fail_text": "violates|failed|try again|not available",
+  "models": {
+    "gpt_image_2.5": "GPT Image 2.5 Flare",
+    "gpt_image_2.5_flare": "GPT Image 2.5 Flare",
+    "gpt_image_2.5_sunburst": "GPT Image 2.5 Sunburst",
+    "seedance_2.0": "Dreamina Seedance 2.0",
+    "seedance_2.0_fast": "Dreamina Seedance 2.0 Fast"
+  },
+  "api": {
+    "_note": "The page's own API answers the driver reads (it never calls them itself).",
+    "generate": "aigc_draft/generate",
+    "history": "get_history_by_ids",
+    "status_failed": 30,
+    "status_done": 50
+  },
+  "duration_popover": ".lv-popover-inner-content",
+  "duration_popover_text": "Total duration",
+  "duration_slider": "[role=\"slider\"][aria-label=\"Duration\"]",
+  "reference_remove": "[aria-label^=\"Remove\"]",
+  "ack_dialog_title": "Acknowledgment",
+  "ack_agree": "Agree"
+}

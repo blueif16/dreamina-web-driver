@@ -1,0 +1,15 @@
+{
+  "_note": "Copy this file to config/local.json (git ignores that file). As copied, it works with the defaults; change a key only when your machine differs. null means: use the default named in the key's \"_\" line. The \"_\" keys are explanations and are ignored.",
+  "chrome_path": null,
+  "_chrome_path": "Chrome or Chromium, as the system that runs it sees the path. Windows: C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe. Linux: /usr/bin/google-chrome or /usr/bin/chromium. macOS: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome. Default: Windows Chrome on Windows and on WSL when it is installed there, else the first of google-chrome, google-chrome-stable, chromium, chromium-browser in /usr/bin.",
+  "launch": null,
+  "_launch": "How Chrome is started. 'wsl-windows': node runs in WSL2 and Chrome on Windows, started through powershell.exe; WSL must use mirrored networking so localhost reaches Chrome's port (dw doctor checks it). 'native': node and Chrome on the same system. Default: 'wsl-windows' when node runs in WSL and chrome_path is a Windows path, else 'native'.",
+  "profile_dir": null,
+  "_profile_dir": "A Chrome profile folder used only by this driver, as Chrome sees the path. It keeps your Dreamina sign-in, so treat it like a password: never commit it, never share it, and never point it at your everyday Chrome profile. Default: %LOCALAPPDATA%\\dreamina-web-driver\\chrome-profile on Windows and wsl-windows, ~/.cache/dreamina-web-driver/chrome-profile elsewhere.",
+  "port": 9333,
+  "_port": "Chrome's remote-debugging port, any free port. Nothing else may listen on it: dw treats whatever answers there as its own browser. Default 9333.",
+  "queue_dir": "var/queue",
+  "_queue_dir": "The job queue (inbox, running, outbox, done, failed, health.json, serve.log), as node sees the path; relative paths are from the repo folder. Default var/queue, which git ignores.",
+  "accept_upload_acknowledgment": false,
+  "_accept_upload_acknowledgment": "Dreamina shows an Acknowledgment dialog before some jobs (seen on AI Video jobs): the account holder is responsible for content made from uploaded materials, holds the rights to them and uploads no one else's personal data. false (default): a job that meets the dialog stops, saves acknowledgment.png and says so. true: the service clicks Agree for you. Only the account holder sets this to true, after reading the dialog."
+}

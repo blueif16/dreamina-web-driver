@@ -1,0 +1,8 @@
+# Machine settings: may hold your profile path and the acknowledgment decision
+config/local.json
+# The job queue: prompts, references, outputs, screenshots of your account
+var/
+# A Chrome profile holds your sign-in cookies: never commit one
+*chrome-profile*/
+node_modules/
+*.log

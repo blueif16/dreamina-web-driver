@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# dw: the Dreamina web service command (see dw --help)
+exec node "$(dirname "$(readlink -f "$0")")/dw.cjs" "$@"

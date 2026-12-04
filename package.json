@@ -1,0 +1,19 @@
+{
+  "name": "dreamina-web-driver",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run Dreamina (GPT Image 2.5, Seedance 2.0) jobs from a queue through a headless Chrome that keeps your own sign-in.",
+  "license": "MIT",
+  "bin": {
+    "dw": "dw.cjs"
+  },
+  "scripts": {
+    "doctor": "node dw.cjs doctor"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "playwright-core": "^1.60.0"
+  }
+}
