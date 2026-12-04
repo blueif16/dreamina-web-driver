@@ -9,15 +9,25 @@ Setup once per machine (README.md, "Setup"):
   dw signin                      open the one visible window for the person to sign in (waits at most 10 min)
 
 Service (one copy per machine, runs in the background, headless):
-  dw serve [--dry-run]           start the service: headless Chrome up; it submits queued jobs one at a time and
-                                 collects each result when Dreamina finishes it (one running job per kind)
-  dw stop                        ask the service to stop after the job it is submitting (closes its browser; jobs
-                                 already with Dreamina are collected on the next start)
+  dw serve [--dry-run]           start the service: headless Chrome up, each kind's queue worked one at a time
+  dw stop                        ask the service to stop after the running job (closes its browser)
   dw status [<id>]               service health, or one job's state and result
+
+Queue (one queue per kind, each with one running slot: max_running in service.json; add --json for agents):
+  dw queue status | watch [--every s] [--for s]   each kind's running task (stage, time, Dreamina status), order, counts
+  dw queue list [--state queued,failed] [--kind image] | show <id>
+  dw queue add <job.json>            the same as dw submit
+  dw queue edit <id> --set key=value [--set ...]    only while queued (prompt, ratio, duration, model, ...)
+  dw queue move <id> --to <n> | --top              within its kind's queue
+  dw queue cancel <id>               queued: removed; with Dreamina: no longer collected (Dreamina keeps the result)
+  dw queue retry <id>                failed/not_free/cancelled; a timed-out one is collected again, not resubmitted
+  dw queue clear --state done|failed|cancelled|not_free   drop records (outbox files kept)
+  States: queued, submitting, waiting_on_dreamina, collecting, done, failed, not_free, cancelled.
+  Records: <queue>/tasks/<id>.json; every change: <queue>/events.jsonl.
 
 Jobs (what agents do):
   dw submit <job.json> [--dry-run]   put a job in the queue, print its id (--dry-run: print the settings it would use)
-  dw wait <id> [--timeout <s>]       wait for a job; exit 0 done, 1 failed, 2 timed out (default 1800 s)
+  dw wait <id> [--timeout <s>]       wait for a job; exit 0 done, 1 failed/not_free/cancelled, 2 timed out (default 1800 s)
   dw image --prompt-file p.txt [--ref a.png ...] [--model gpt_image_2.5|gpt_image_2.5_sunburst]
            [--ratio 16:9] [--resolution 1K] [--quality medium] [--count 1] [--unlimited on|off] --out <dir>
   dw video --prompt-file p.txt [--ref-video v.mp4 ...] [--ref-image i.png ...] [--model seedance_2.0]
@@ -31,7 +41,7 @@ Unset settings come from service.json; --duration N sets the slider to exactly N
 Free check: with unlimited true (default), just before Generate the page must show the Unlimited switch on and price 0
 for that job; otherwise nothing is submitted and the job fails with reason not_free, the price read and not_free.png.
 With "unlimited": false the check is skipped and credits are spent.
-Outputs: <queue_dir>/outbox/<id>/ with the files and result.json. Machine settings: config/local.json.`;
+Outputs: <queue>/outbox/<id>/ with the files and result.json. Machine settings (queue_dir is <queue>): config/local.json.`;
 
 const fs = require('fs');
 const path = require('path');
@@ -78,7 +88,7 @@ const L = loadLocal();
 const Q = {
   root: L.queue_dir, inbox: path.join(L.queue_dir, 'inbox'), running: path.join(L.queue_dir, 'running'),
   outbox: path.join(L.queue_dir, 'outbox'), done: path.join(L.queue_dir, 'done'), failed: path.join(L.queue_dir, 'failed'),
-  health: path.join(L.queue_dir, 'health.json'), browser: path.join(L.queue_dir, 'browser.json'), lock: path.join(L.queue_dir, 'serve.lock'), stop: path.join(L.queue_dir, 'stop'),
+  health: path.join(L.queue_dir, 'health.json'), tasks: path.join(L.queue_dir, 'tasks'), events: path.join(L.queue_dir, 'events.jsonl'), browser: path.join(L.queue_dir, 'browser.json'), lock: path.join(L.queue_dir, 'serve.lock'), stop: path.join(L.queue_dir, 'stop'),
 };
 const CDP = `http://localhost:${L.port}`;
 let PW;
@@ -92,12 +102,12 @@ function playwright() {
 
 // ---------- small helpers ----------
 function parseArgs(argv) {
-  const a = { _: [], ref: [], 'ref-video': [], 'ref-image': [] };
+  const a = { _: [], ref: [], 'ref-video': [], 'ref-image': [], set: [] };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
     if (!k.startsWith('--')) { a._.push(k); continue; }
     const key = k.slice(2);
-    if (['dry-run', 'help'].includes(key)) { a[key] = true; continue; }
+    if (['dry-run', 'help', 'json', 'top'].includes(key)) { a[key] = true; continue; }
     const v = argv[++i];
     if (Array.isArray(a[key])) a[key].push(v); else a[key] = v;
   }
@@ -109,7 +119,7 @@ const readJson = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } c
 function writeJson(f, o) { const t = f + '.tmp' + process.pid; fs.writeFileSync(t, JSON.stringify(o, null, 2)); fs.renameSync(t, f); }
 const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sha1 = f => crypto.createHash('sha1').update(fs.readFileSync(f)).digest('hex');
-function ensureQueue() { for (const d of [Q.inbox, Q.running, Q.outbox, Q.done, Q.failed]) fs.mkdirSync(d, { recursive: true }); }
+function ensureQueue() { for (const d of [Q.tasks, Q.outbox]) fs.mkdirSync(d, { recursive: true }); }
 async function cdpVersion() {
   try { const r = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(3000) }); return await r.json(); } catch { return null; }
 }
@@ -416,7 +426,13 @@ async function readSession(page, url) {
 }
 
 // Step 2: null while Dreamina still works on it; the files once it is done; a JobError if Dreamina failed it.
-async function collectJob(page, job, sub, outDir) {
+function progressOf(rec, depth = 0) {
+  // Dreamina's own progress figure for a record, when its data carries one.
+  if (!rec || typeof rec !== 'object' || depth > 4) return null;
+  for (const [k, v] of Object.entries(rec)) { if (/progress|percent/i.test(k) && typeof v === 'number') return v; if (v && typeof v === 'object' && !Array.isArray(v)) { const p = progressOf(v, depth + 1); if (p != null) return p; } }
+  return null;
+}
+async function collectJob(page, job, sub, outDir, beforeDownload) {
   const known = RECS.get(sub.history_record_id);
   if (sub.workspace_url && /workspace=/.test(sub.workspace_url) && !(known && known.status === SEL.api.status_done && known.item_list?.length) && Date.now() - (sub._read || 0) > 15000) {
     sub._read = Date.now(); await readSession(page, sub.workspace_url).catch(() => {});
@@ -432,6 +448,7 @@ async function collectJob(page, job, sub, outDir) {
   if (rec.status !== SEL.api.status_done || !rec.item_list?.length) return null;
   const media = extractMedia(rec.item_list, job.kind);
   if (!media.length) return null;
+  if (beforeDownload) await beforeDownload();
   const files = [];
   for (const [i, m] of media.entries()) {
     const r = await page.request.get(m.url);
@@ -445,20 +462,98 @@ async function collectJob(page, job, sub, outDir) {
   return files;
 }
 
+// ---------- the task store: one record per task, written atomically ----------
+// States: queued -> submitting -> waiting_on_dreamina -> collecting -> done; or failed, not_free, cancelled.
+// A task that reached Dreamina keeps its record id and session in the record, so a restart collects it and never
+// submits it again. Every state change is one line in events.jsonl.
+const ACTIVE = ['submitting', 'waiting_on_dreamina', 'collecting'];
+const FINAL = ['done', 'failed', 'not_free', 'cancelled'];
+const taskFile = id => path.join(Q.tasks, id + '.json');
+const readTask = id => readJson(taskFile(id));
+const allTasks = () => fs.readdirSync(Q.tasks).filter(f => f.endsWith('.json')).map(f => readJson(path.join(Q.tasks, f))).filter(Boolean);
+const slots = kind => (SVC.max_running && SVC.max_running[kind]) || (SVC.max_running && SVC.max_running.default) || 1;
+const queuedInOrder = kind => allTasks().filter(t => t.state === 'queued' && (!kind || t.kind === kind)).sort((x, y) => (x.position - y.position) || x.created.localeCompare(y.created));
+function event(e) { fs.appendFileSync(Q.events, JSON.stringify({ t: now(), ...e }) + '\n'); }
+function lockTask(id) {
+  const lf = taskFile(id) + '.lock', end = Date.now() + 15000;
+  for (;;) {
+    try { fs.closeSync(fs.openSync(lf, 'wx')); return () => { try { fs.unlinkSync(lf); } catch {} }; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try { if (Date.now() - fs.statSync(lf).mtimeMs > 30000) fs.unlinkSync(lf); } catch {}
+      if (Date.now() > end) throw new Error(`task ${id} is locked by another dw`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+// Change one task under its lock, from a fresh read. fn returns false to leave it unchanged.
+function updateTask(id, fn) {
+  const unlock = lockTask(id);
+  try {
+    const t = readTask(id); if (!t) return null;
+    const from = t.state;
+    if (fn(t) === false) return null;
+    t.updated = now();
+    if (t.state !== from) { (t.changes ||= []).push({ state: t.state, at: t.updated, note: t._note || null }); event({ id, from, to: t.state, note: t._note || null }); }
+    else if (t._note) event({ id, state: t.state, note: t._note });
+    delete t._note;
+    writeJson(taskFile(id), t);
+    return t;
+  } finally { unlock(); }
+}
+function newTask(id, job, key, state = 'queued', extra = {}) {
+  const q = queuedInOrder(job.kind);
+  const t = { id, kind: job.kind, key, job, state, position: (q.length ? q[q.length - 1].position : 0) + 1, created: now(), updated: now(),
+    changes: [{ state, at: now(), note: extra._note || 'added' }], attempts: 0, dreamina: null, price_at_submit: null, page_used: null,
+    settings: null, outputs: [], out_dir: path.join(Q.outbox, id), last_error: null, cancel_requested: false, ...extra };
+  delete t._note;
+  writeJson(taskFile(id), t); event({ id, from: null, to: state, note: 'added' });
+  return t;
+}
+function writeResult(t) {
+  fs.mkdirSync(t.out_dir, { recursive: true });
+  writeJson(path.join(t.out_dir, 'result.json'), { id: t.id, kind: t.kind, job: t.job, prompt: t.job.prompt,
+    inputs: [...(t.job.refs || []), ...(t.job.ref_images || []), ...(t.job.ref_videos || [])].map(f => ({ file: f, sha1: fs.existsSync(f) ? sha1(f) : null })),
+    tool: { driver: 'dreamina-web-driver', page: SEL.home }, finished: now(), pass: t.state === 'done', state: t.state,
+    settings: t.settings, page_used: t.page_used, price_at_submit: t.price_at_submit, history_record_id: t.dreamina?.history_record_id || null,
+    workspace_url: t.dreamina?.workspace_url || null, outputs: t.outputs, attempts: t.attempts, changes: t.changes,
+    reason: t.last_error?.reason || null, error: t.last_error?.msg || null, next_action: t.state === 'done' ? null : (t.last_error?.next || null) });
+}
+// The old folders (inbox, running, done, failed) become records once; their files move to legacy/.
+function migrate() {
+  for (const [dir, st] of [['done', 'done'], ['failed', 'failed'], ['running', 'running'], ['inbox', 'queued']]) {
+    const d = path.join(Q.root, dir); if (!fs.existsSync(d)) continue;
+    const files = fs.readdirSync(d).filter(f => f.endsWith('.json')).map(f => ({ f, t: fs.statSync(path.join(d, f)).mtimeMs })).sort((x, y) => x.t - y.t);
+    for (const { f } of files) {
+      const id = f.replace(/\.json$/, ''); const j = readJson(path.join(d, f));
+      if (j && !readTask(id)) {
+        const sub = j._dreamina; const job = { ...j }; delete job._dreamina; delete job._attempt; delete job.submitted;
+        const res = readJson(path.join(Q.outbox, id, 'result.json'));
+        const state = st === 'running' ? (sub?.history_record_id ? 'waiting_on_dreamina' : 'queued') : st;
+        newTask(id, job, id.split('-')[1], state, { _note: `from the ${dir} folder`, dreamina: sub || (res?.history_record_id ? { history_record_id: res.history_record_id } : null),
+          outputs: res?.outputs || [], price_at_submit: res?.price_at_submit || null, page_used: res?.page_used || null,
+          last_error: st === 'failed' ? { msg: res?.error || null, reason: res?.reason || null, next: res?.next_action || null } : null });
+      }
+      fs.mkdirSync(path.join(Q.root, 'legacy', dir), { recursive: true });
+      fs.renameSync(path.join(d, f), path.join(Q.root, 'legacy', dir, f));
+    }
+  }
+}
+
 // ---------- the service ----------
 async function serve(a) {
   ensureQueue();
-  if (a['dry-run']) { console.log(JSON.stringify({ would: 'serve', chrome: L.chrome_path, launch: L.launch, profile: L.profile_dir, port: L.port, queue: Q.root, accept_upload_acknowledgment: L.accept_upload_acknowledgment, headless: true }, null, 2)); return 0; }
+  if (a['dry-run']) { console.log(JSON.stringify({ would: 'serve', chrome: L.chrome_path, launch: L.launch, profile: L.profile_dir, port: L.port, queue: Q.root, max_running: SVC.max_running, accept_upload_acknowledgment: L.accept_upload_acknowledgment, headless: true }, null, 2)); return 0; }
   const held = readJson(Q.lock);
   if (held && pidAlive(held.pid)) { console.error(`dw: the service already runs (pid ${held.pid})`); return 1; }
   { const v = await cdpVersion(); if (v && !isOwn(v)) { console.error('dw: ' + FOREIGN()); return 1; } }
   writeJson(Q.lock, { pid: process.pid, started: now() });
   try { fs.unlinkSync(Q.stop); } catch {}
-  const H = { alive: true, pid: process.pid, started: now(), mode: 'none', signed_in: null, queue_length: 0, running: null, waiting_on_dreamina: [],
+  migrate();
+  const H = { alive: true, pid: process.pid, started: now(), mode: 'none', signed_in: null, max_running: SVC.max_running, queue_length: {}, running: [],
     last_error: null, last_success: null, needs: null, updated: now() };
-  const pending = new Map();   // id -> { f, runFile, job, outDir, sub, attempt, started }
-  const beat = () => { H.updated = now(); H.queue_length = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).length;
-    H.waiting_on_dreamina = [...pending].map(([id, p]) => ({ id, kind: p.job.kind, history_record_id: p.sub.history_record_id, submitted: p.sub.submitted_at })); writeJson(Q.health, H); };
+  const beat = () => { H.updated = now(); const ts = allTasks(); H.queue_length = {}; for (const t of ts) if (t.state === 'queued') H.queue_length[t.kind] = (H.queue_length[t.kind] || 0) + 1;
+    H.running = ts.filter(t => ACTIVE.includes(t.state)).map(t => ({ id: t.id, kind: t.kind, state: t.state, since: t.updated, history_record_id: t.dreamina?.history_record_id || null, dreamina_status: t.dreamina?.status ?? null, progress: t.dreamina?.progress ?? null }));
+    writeJson(Q.health, H); };
   const timer = setInterval(beat, SVC.health_every_s * 1000); beat();
   const log = m => { const line = `${now()} ${m}`; console.log(line); fs.appendFileSync(path.join(Q.root, 'serve.log'), line + '\n'); };
   let B = null;
@@ -488,85 +583,76 @@ async function serve(a) {
     if (!H.signed_in) await signInFlow();
     return B;
   }
-  const baseOf = async (id, job) => ({ id, kind: job.kind, job, prompt: job.prompt,
-    inputs: [...(job.refs || []), ...(job.ref_images || []), ...(job.ref_videos || [])].map(f => ({ file: f, sha1: fs.existsSync(f) ? sha1(f) : null })),
-    tool: { driver: 'dreamina-web-driver', page: SEL.home, browser: (await cdpVersion())?.Browser || null, mode: H.mode }, finished: now() });
-  async function finish(id, f, runFile, job, outDir, ok, extra, err) {
-    const base = await baseOf(id, job);
-    if (ok) {
-      writeJson(path.join(outDir, 'result.json'), { ...base, pass: true, ...extra, next_action: null });
-      fs.renameSync(runFile, path.join(Q.done, f)); H.last_success = { time: now(), job: id }; log(`job ${id} done`);
-    } else {
-      writeJson(path.join(outDir, 'result.json'), { ...base, pass: false, ...(extra || {}), reason: err?.reason || null, price_read: err?.price || null, error: err?.message.split('\n')[0], next_action: err?.next || 'look at serve.log and the screenshots in this folder' });
-      fs.renameSync(runFile, path.join(Q.failed, f)); log(`job ${id} failed`);
-    }
-    pending.delete(id); delete blocked[job.kind]; beat();
-  }
-  const requeue = (runFile, f, job, t) => { writeJson(runFile, job); const to = path.join(Q.inbox, f); fs.renameSync(runFile, to); if (t) fs.utimesSync(to, t / 1000, t / 1000); };   // t keeps its place in the queue
-  log(`service up (pid ${process.pid}), queue ${Q.root}`);
-  // Resume: a job already submitted (its Dreamina record id is in its file) is collected, not submitted again; a job
-  // that had not reached Generate goes back to the front of the queue.
-  for (const f of fs.readdirSync(Q.running).filter(f => f.endsWith('.json'))) {
-    const runFile = path.join(Q.running, f), job = readJson(runFile), id = f.replace(/\.json$/, '');
-    if (job?._dreamina?.history_record_id) { pending.set(id, { f, runFile, job, outDir: path.join(Q.outbox, id), sub: job._dreamina, attempt: job._attempt || 1, started: Date.parse(job._dreamina.submitted_at) }); log(`resumed ${f}: collecting ${job._dreamina.history_record_id}`); }
-    else { fs.renameSync(runFile, path.join(Q.inbox, f)); log(`resumed ${f}: back in the queue`); }
-  }
-  // The plan runs one unlimited generation of a kind at a time ("You can run up to 1 generation at a time with
-  // unlimited generations"; an image ran beside a video). A refused kind waits until one of its jobs finishes, or a
-  // minute when the running one is not ours (submitted before a restart, or by hand).
-  const blocked = {}, lastRefresh0 = Date.now();
-  let lastRefresh = lastRefresh0, refreshTurn = 0;
+  const fail = (id, state, e, note) => { const t = updateTask(id, t => { t.state = state; t._note = note || e.message.split('\n')[0]; t.last_error = { at: now(), msg: e.message.split('\n')[0], reason: e.reason || null, price: e.price || null, next: e.next || null }; }); if (t) writeResult(t); log(`task ${id} ${state}: ${e.message.split('\n')[0]}`); };
+  log(`service up (pid ${process.pid}), queue ${Q.root}, max_running per kind ${JSON.stringify(SVC.max_running)}`);
+  // A task left in submitting by a service that died had not got a record id: it goes back to the queue.
+  for (const t of allTasks().filter(t => t.state === 'submitting')) updateTask(t.id, t => { t.state = 'queued'; t._note = 'the service stopped before Dreamina answered; queued again'; });
+  for (const t of allTasks().filter(t => t.state === 'waiting_on_dreamina' || t.state === 'collecting')) log(`resumed ${t.id}: collecting ${t.dreamina?.history_record_id}`);
+  // The plan also refuses a second generation of a kind ("You can run up to 1 generation at a time with unlimited
+  // generations"): a kind refused that way waits a minute (the running one may be someone else's).
+  const blocked = {}, reads = new Map();
   while (!fs.existsSync(Q.stop)) {
     try { await up(); } catch (e) { H.last_error = { time: now(), msg: e.message }; if (e instanceof ForeignBrowser) H.needs = e.message; log('browser: ' + e.message); await sleep(15000); continue; }
-    // 1. Collect whatever Dreamina has finished.
-    for (const [id, p] of [...pending]) {
+    // 1. Collect: every task with Dreamina, from its own session page.
+    for (const t of allTasks().filter(t => t.state === 'waiting_on_dreamina' || t.state === 'collecting')) {
+      const hid = t.dreamina?.history_record_id;
+      if (t.cancel_requested) { const c = updateTask(t.id, t => { t.state = 'cancelled'; t._note = `cancelled while with Dreamina; it keeps generating record ${hid} and the result stays in the account's history (session ${t.dreamina?.workspace_url || '-'}); the service no longer collects it`; }); if (c) writeResult(c); log(`task ${t.id} cancelled`); continue; }
+      const sub = reads.get(t.id) || { ...t.dreamina }; reads.set(t.id, sub);
       try {
-        const files = await collectJob(B.page, p.job, p.sub, p.outDir);
-        if (files) { await finish(id, p.f, p.runFile, p.job, p.outDir, true, { ...p.sub, outputs: files, seconds: Math.round((Date.now() - p.started) / 1000) }); continue; }
-        if (Date.now() - Date.parse(p.sub.collect_from || p.sub.submitted_at) > SVC.job_timeout_min[p.job.kind] * 60000) {
-          await B.page.screenshot({ path: path.join(p.outDir, 'after.png') }).catch(() => {});
-          if (p.attempt <= SVC.retries) { delete p.job._dreamina; p.job._attempt = p.attempt + 1; requeue(p.runFile, p.f, p.job); pending.delete(id); log(`job ${id}: no result within ${SVC.job_timeout_min[p.job.kind]} min; queued again`); }
-          else await finish(id, p.f, p.runFile, p.job, p.outDir, false, p.sub, new JobError(`no result within ${SVC.job_timeout_min[p.job.kind]} min (record ${p.sub.history_record_id})`, { next: 'look at after.png; Dreamina may be busy ("Too many people are generating")' }));
+        const files = await collectJob(B.page, t.job, sub, t.out_dir, async () => { updateTask(t.id, x => { x.state = 'collecting'; x._note = 'Dreamina is done; downloading'; }); });
+        const rec = RECS.get(hid);
+        if (rec && (rec.status !== t.dreamina?.status || progressOf(rec) !== t.dreamina?.progress)) updateTask(t.id, x => { if (!x.dreamina) return false; x.dreamina.status = rec.status; x.dreamina.progress = progressOf(rec); });
+        if (files) {
+          const d = updateTask(t.id, x => { x.state = 'done'; x.outputs = files; x._note = `${files.length} file(s)`; x.seconds_with_dreamina = Math.round((Date.now() - Date.parse(x.dreamina.submitted_at)) / 1000); });
+          if (d) writeResult(d); reads.delete(t.id); delete blocked[t.kind]; H.last_success = { time: now(), job: t.id }; log(`task ${t.id} done`); continue;
+        }
+        if (Date.now() - Date.parse(t.dreamina.collect_from || t.dreamina.submitted_at) > SVC.job_timeout_min[t.kind] * 60000) {
+          await B.page.screenshot({ path: path.join(t.out_dir, 'after.png') }).catch(() => {});
+          fail(t.id, 'failed', new JobError(`no result within ${SVC.job_timeout_min[t.kind]} min (record ${hid}, Dreamina status ${rec?.status ?? '?'})`, { next: `Dreamina may still finish it: dw queue retry ${t.id} collects it again (it is not submitted again)` }));
+          reads.delete(t.id); delete blocked[t.kind];
         }
       } catch (e) {
-        H.last_error = { time: now(), job: id, msg: e.message.split('\n')[0] };
-        if (e instanceof JobError && e.retry && p.attempt <= SVC.retries) { log(`job ${id}: ${e.message}; trying the download again`); continue; }
-        await finish(id, p.f, p.runFile, p.job, p.outDir, false, p.sub, e);
+        if (e instanceof JobError && e.retry) { log(`task ${t.id}: ${e.message}; trying again`); continue; }
+        fail(t.id, 'failed', e); reads.delete(t.id); delete blocked[t.kind];
       }
     }
-    // 2. Submit the oldest queued job whose kind the page takes now.
+    // 2. Submit: one queue per kind, each with its own slot (max_running per kind, default 1: the site runs one
+    // generation per kind at a time). An image and a video may run together, never two of one kind.
     for (const k of Object.keys(blocked)) if (Date.now() > blocked[k]) delete blocked[k];
-    const next = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).map(f => ({ f, t: fs.statSync(path.join(Q.inbox, f)).mtimeMs, kind: readJson(path.join(Q.inbox, f))?.kind }))
-      .filter(x => !blocked[x.kind]).sort((x, y) => x.t - y.t)[0];
+    const ts = allTasks(), activeOf = k => ts.filter(t => t.kind === k && ACTIVE.includes(t.state)).length;
+    const active = ts.filter(t => ACTIVE.includes(t.state)).length;
+    const next = queuedInOrder().find(t => !blocked[t.kind] && activeOf(t.kind) < slots(t.kind));
     if (next) {
-      const id = next.f.replace(/\.json$/, '');
-      const runFile = path.join(Q.running, next.f);
-      fs.renameSync(path.join(Q.inbox, next.f), runFile);
-      const job = readJson(runFile);
-      const attempt = job._attempt || 1;
-      const outDir = path.join(Q.outbox, id); fs.mkdirSync(outDir, { recursive: true });
-      H.running = { id, kind: job.kind, attempt, started: now() }; beat();
-      log(`job ${id} (${job.kind}) attempt ${attempt}`);
+      const t = updateTask(next.id, t => { if (t.state !== 'queued') return false; t.state = 'submitting'; t.attempts += 1; t._note = `attempt ${t.attempts}`; });
+      if (!t) continue;
+      log(`task ${t.id} (${t.kind}) submitting, attempt ${t.attempts}`);
+      fs.mkdirSync(t.out_dir, { recursive: true });
       try {
-        const sub = await Promise.race([submitJob(B.page, job, outDir, m => log(`job ${id}: ${m}`), pending.size),
+        const sub = await Promise.race([submitJob(B.page, t.job, t.out_dir, m => log(`task ${t.id}: ${m}`), activeOf(t.kind)),
           sleep(300000).then(() => { throw new JobError('stuck before Generate', { retry: true }); })]);
-        job._dreamina = sub; job._attempt = attempt; writeJson(runFile, job);
-        pending.set(id, { f: next.f, runFile, job, outDir, sub, attempt, started: Date.now() });
-        log(`job ${id}: submitted, record ${sub.history_record_id}; the page is free for the next job`);
+        const w = updateTask(t.id, x => {
+          x.settings = sub.settings; x.page_used = sub.page_used; x.price_at_submit = sub.price_at_submit;
+          x.unlimited_offered = sub.unlimited_offered; x.unlimited_used = sub.unlimited_used; x.toolbar_at_submit = sub.toolbar_at_submit;
+          x.dreamina = { history_record_id: sub.history_record_id, submit_id: sub.submit_id, workspace_url: sub.workspace_url, submitted_at: sub.submitted_at, status: null, progress: null };
+          x.state = 'waiting_on_dreamina'; x._note = `record ${sub.history_record_id}`;
+        });
+        log(`task ${t.id}: with Dreamina, record ${sub.history_record_id}${w?.cancel_requested ? ' (cancel asked; stops collecting next round)' : ''}`);
       } catch (e) {
-        log(`job ${id} attempt ${attempt} failed: ${e.message.split('\n')[0]}`);
-        H.last_error = { time: now(), job: id, msg: e.message.split('\n')[0] };
-        if (e instanceof ForeignBrowser) { H.needs = e.message; requeue(runFile, next.f, job, next.t); }
-        else if (e.busy) { delete job._attempt; requeue(runFile, next.f, job, next.t); blocked[job.kind] = Date.now() + 60000; log(`job ${id} waits: the plan runs one ${job.kind} at a time and one is running`); }
-        else if ((!(e instanceof JobError) || e.retry) && attempt <= SVC.retries) { job._attempt = attempt + 1; requeue(runFile, next.f, job, next.t); if (!(e instanceof JobError)) { await drop(); await closeChrome().catch(() => {}); } }
-        else await finish(id, next.f, runFile, job, outDir, false, null, e);
+        H.last_error = { time: now(), job: t.id, msg: e.message.split('\n')[0] };
+        if (e instanceof ForeignBrowser) { H.needs = e.message; updateTask(t.id, x => { x.state = 'queued'; x.attempts -= 1; x._note = 'waits: ' + e.message; }); }
+        else if (e.reason === 'not_free') fail(t.id, 'not_free', e);
+        else if (e.busy) { blocked[t.kind] = Date.now() + 60000; updateTask(t.id, x => { x.state = 'queued'; x.attempts -= 1; x._note = `waits: Dreamina runs one ${t.kind} at a time on the plan and one is running`; }); log(`task ${t.id} waits: ${e.message}`); }
+        else if ((!(e instanceof JobError) || e.retry) && t.attempts <= SVC.retries) {
+          updateTask(t.id, x => { x.state = 'queued'; x.last_error = { at: now(), msg: e.message.split('\n')[0] }; x._note = 'queued again after: ' + e.message.split('\n')[0]; });
+          log(`task ${t.id} attempt ${t.attempts} failed: ${e.message.split('\n')[0]}; queued again`);
+          if (!(e instanceof JobError)) { await drop(); await closeChrome().catch(() => {}); }
+        } else fail(t.id, 'failed', e);
       }
-      H.running = null; beat();
-      continue;
+      beat(); continue;
     }
     await sleep(3000);
   }
-  log(`stop asked; closing (${pending.size} job(s) still with Dreamina stay in running/ and are collected on the next start)`); await drop(); await closeChrome();
+  log(`stop asked; closing (tasks with Dreamina stay waiting_on_dreamina and are collected on the next start)`); await drop(); await closeChrome().catch(() => {});
   clearInterval(timer); H.alive = false; H.mode = 'none'; beat();
   try { fs.unlinkSync(Q.lock); } catch {}
   try { fs.unlinkSync(Q.stop); } catch {}
@@ -592,31 +678,128 @@ function normaliseJob(j, base) {
   return job;
 }
 function submit(jobOrFile, a) {
-  ensureQueue();
+  ensureQueue(); migrate();
   const raw = typeof jobOrFile === 'string' ? readJson(jobOrFile) : jobOrFile;
   if (!raw) throw new Error('cannot read the job file');
   const job = normaliseJob(raw, typeof jobOrFile === 'string' ? path.dirname(path.resolve(jobOrFile)) : process.cwd());
-  if (a['dry-run']) { console.log(JSON.stringify({ would_submit: job, settings: settingsFor(job), queue: Q.inbox }, null, 2)); return null; }
-  // Resumable: the same job (same content) already queued, running or done is not submitted again.
+  if (a['dry-run']) { console.log(JSON.stringify({ would_submit: job, settings: settingsFor(job), queue: Q.tasks }, null, 2)); return null; }
+  // Resumable: the same job (same content) already queued, running or done is not added again.
   const key = crypto.createHash('sha1').update(JSON.stringify(job)).digest('hex').slice(0, 10);
-  for (const d of [Q.inbox, Q.running, Q.done]) for (const f of fs.readdirSync(d)) if (f.endsWith(`-${key}.json`)) return f.replace(/\.json$/, '');
+  const same = allTasks().find(t => t.key === key && !['failed', 'cancelled', 'not_free'].includes(t.state));
+  if (same) return same.id;
   const id = `${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}-${key}`;
-  writeJson(path.join(Q.inbox, id + '.json'), { ...job, submitted: now() });
+  newTask(id, job, key);
   return id;
 }
-function jobState(id) {
-  for (const [st, d] of [['queued', Q.inbox], ['running', Q.running], ['done', Q.done], ['failed', Q.failed]]) if (fs.existsSync(path.join(d, id + '.json'))) return st;
-  return 'unknown';
-}
+function jobState(id) { return readTask(id)?.state || 'unknown'; }
 async function waitFor(id, timeoutS) {
   const end = Date.now() + timeoutS * 1000;
   while (Date.now() < end) {
     const st = jobState(id);
-    if (st === 'done' || st === 'failed') return { state: st, result: readJson(path.join(Q.outbox, id, 'result.json')) };
+    if (FINAL.includes(st)) return { state: st, result: readJson(path.join(Q.outbox, id, 'result.json')) };
     if (st === 'unknown') return { state: st };
     await sleep(3000);
   }
   return { state: 'timeout' };
+}
+
+// ---------- dw queue: list, show, add, edit, move, cancel, retry, clear, status, watch ----------
+const ago = iso => { const s = Math.round((Date.now() - Date.parse(iso)) / 1000); return s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h'; };
+const brief = t => ({ id: t.id, kind: t.kind, state: t.state, position: t.state === 'queued' ? queuedInOrder(t.kind).findIndex(x => x.id === t.id) + 1 : null,
+  attempts: t.attempts, since: t.updated, created: t.created, record: t.dreamina?.history_record_id || null, outputs: (t.outputs || []).map(o => o.file),
+  error: t.last_error?.msg || null, prompt: (t.job.prompt || '').slice(0, 70) });
+function queueStatus() {
+  const ts = allTasks(), h = health(), kinds = [...new Set(['image', 'video', ...ts.map(t => t.kind)])];
+  const counts = {}; for (const t of ts) counts[t.state] = (counts[t.state] || 0) + 1;
+  const per = {};
+  for (const k of kinds) per[k] = { slots: slots(k),
+    running: ts.filter(t => t.kind === k && ACTIVE.includes(t.state)).map(t => ({ id: t.id, stage: t.state, for: ago(t.updated),
+      with_dreamina_for: t.dreamina?.submitted_at ? ago(t.dreamina.submitted_at) : null, record: t.dreamina?.history_record_id || null,
+      dreamina_status: t.dreamina?.status ?? null, progress: t.dreamina?.progress ?? null, cancel_asked: !!t.cancel_requested, prompt: (t.job.prompt || '').slice(0, 60) })),
+    queued: queuedInOrder(k).map((t, i) => ({ n: i + 1, id: t.id, waiting: ago(t.created), note: t.changes?.[t.changes.length - 1]?.note || null, prompt: (t.job.prompt || '').slice(0, 60) })) };
+  return { service: { alive: h.alive, pid: h.pid || null, mode: h.mode || null, signed_in: h.signed_in ?? null, needs: h.needs || null, last_error: h.last_error || null, last_success: h.last_success || null },
+    kinds: per, counts };
+}
+function printStatus(s) {
+  const v = s.service;
+  console.log(`service: ${v.alive ? `up (pid ${v.pid}, ${v.mode}, signed in ${v.signed_in})` : 'DOWN (start: dw serve)'}${v.needs ? `  NEEDS: ${v.needs}` : ''}`);
+  for (const [k, q] of Object.entries(s.kinds)) {
+    console.log(`\n${k} (${q.slots} at a time)`);
+    if (!q.running.length) console.log('  running: -');
+    for (const r of q.running) console.log(`  running: ${r.id}  ${r.stage} ${r.for}${r.with_dreamina_for ? `, with Dreamina ${r.with_dreamina_for}` : ''}${r.record ? `, record ${r.record}` : ''}${r.dreamina_status != null ? `, Dreamina status ${r.dreamina_status}` : ''}${r.progress != null ? `, ${r.progress}%` : ''}${r.cancel_asked ? ', CANCEL ASKED' : ''}\n           ${r.prompt}`);
+    for (const q2 of q.queued) console.log(`  ${String(q2.n).padStart(3)}. ${q2.id}  waiting ${q2.waiting}  ${q2.prompt}`);
+  }
+  console.log('\ncounts: ' + Object.entries(s.counts).map(([k, n]) => `${k} ${n}`).join(', '));
+  if (v.last_error) console.log(`last error: ${v.last_error.time} ${v.last_error.job || ''} ${v.last_error.msg}`);
+}
+function parseValue(v) { if (v === 'true') return true; if (v === 'false') return false; if (v === 'null') return null; if (/^-?\d+(\.\d+)?$/.test(v)) return Number(v); return v; }
+async function queueCmd(a) {
+  ensureQueue(); migrate();
+  const sub = a._[1], id = a._[2], out = o => console.log(JSON.stringify(o, null, 2));
+  const need = () => { const t = id && readTask(id); if (!t) throw new Error(`no task ${id || '(give an id)'}; dw queue list shows them`); return t; };
+  if (sub === 'list') {
+    let ts = allTasks(); if (a.state) ts = ts.filter(t => a.state.split(',').includes(t.state)); if (a.kind) ts = ts.filter(t => t.kind === a.kind);
+    ts.sort((x, y) => x.created.localeCompare(y.created));
+    if (a.json) { out(ts.map(brief)); return 0; }
+    for (const b of ts.map(brief)) console.log(`${b.id}  ${b.kind.padEnd(5)} ${b.state.padEnd(19)} ${b.position ? '#' + b.position + ' ' : ''}${ago(b.since)} ago  ${b.error ? 'error: ' + b.error.slice(0, 60) : b.prompt}`);
+    return 0;
+  }
+  if (sub === 'show') { const t = need(); out({ ...t, result: readJson(path.join(t.out_dir, 'result.json')) }); return 0; }
+  if (sub === 'add') { if (!id) throw new Error('dw queue add <job.json>'); const nid = submit(id, a); if (nid) console.log(a.json ? JSON.stringify(brief(readTask(nid))) : nid); return 0; }
+  if (sub === 'edit') {
+    need(); const sets = a.set || []; if (!sets.length) throw new Error('dw queue edit <id> --set key=value [--set ...]');
+    const t = updateTask(id, t => {
+      if (t.state !== 'queued') throw new Error(`task ${id} is ${t.state}; only a queued task can be edited`);
+      const j = { ...t.job };
+      for (const kv of sets) { const i = kv.indexOf('='); if (i < 1) throw new Error('--set takes key=value'); const k = kv.slice(0, i); j[k] = parseValue(kv.slice(i + 1)); if (k === 'prompt') delete j.prompt_file; }
+      if (j.kind !== t.kind) throw new Error('kind cannot change; cancel it and add a new task');
+      t.job = normaliseJob(j, process.cwd()); t._note = 'edited: ' + sets.join(', ');
+    });
+    out(brief(t)); return 0;
+  }
+  if (sub === 'move') {
+    const t = need(); if (t.state !== 'queued') throw new Error(`task ${id} is ${t.state}; only a queued task can move`);
+    const q = queuedInOrder(t.kind).filter(x => x.id !== id);
+    const n = a.top ? 1 : Number(a.to); if (!(n >= 1)) throw new Error('dw queue move <id> --to <n> | --top');
+    q.splice(Math.min(n, q.length + 1) - 1, 0, t);
+    q.forEach((x, i) => updateTask(x.id, y => { if (y.state !== 'queued') return false; if (y.position === i + 1 && x.id !== id) return false; y.position = i + 1; if (x.id === id) y._note = `moved to ${i + 1} in the ${t.kind} queue`; }));
+    out(queuedInOrder(t.kind).map((x, i) => ({ n: i + 1, id: x.id }))); return 0;
+  }
+  if (sub === 'cancel') {
+    need();
+    const t = updateTask(id, t => {
+      if (t.state === 'queued') { t.state = 'cancelled'; t._note = 'cancelled while queued; nothing was sent to Dreamina'; return; }
+      if (ACTIVE.includes(t.state)) { t.cancel_requested = true; t._note = 'cancel asked'; return; }
+      throw new Error(`task ${id} is already ${t.state}`);
+    });
+    if (t.state === 'cancelled') writeResult(t);
+    out({ id, state: t.state, note: t.state === 'cancelled' ? 'removed from the queue; nothing was sent to Dreamina'
+      : `the service stops collecting it within seconds and marks it cancelled. Dreamina cannot be stopped from here: ${t.dreamina?.history_record_id ? `record ${t.dreamina.history_record_id} keeps generating and its result stays in the account's history` : 'if Generate was already pressed, the result appears in the account history'}; it still holds the ${t.kind} slot on Dreamina until it ends` });
+    return 0;
+  }
+  if (sub === 'retry') {
+    need();
+    const t = updateTask(id, t => {
+      if (!FINAL.includes(t.state) || t.state === 'done') throw new Error(`task ${id} is ${t.state}; retry is for failed, not_free or cancelled tasks`);
+      if (t.dreamina?.history_record_id && /no result within/.test(t.last_error?.msg || '')) { t.state = 'waiting_on_dreamina'; t.dreamina.collect_from = now(); t._note = 'retry: collect the same record again (not submitted again)'; }
+      else { t.state = 'queued'; t.dreamina = null; t.attempts = 0; t.position = (queuedInOrder(t.kind).pop()?.position || 0) + 1; t._note = 'retry: queued again at the end'; }
+      t.cancel_requested = false; t.last_error = null;
+    });
+    out(brief(t)); return 0;
+  }
+  if (sub === 'clear') {
+    const st = a.state; if (!['done', 'failed', 'cancelled', 'not_free'].includes(st)) throw new Error('dw queue clear --state done|failed|cancelled|not_free');
+    const gone = [];
+    for (const t of allTasks().filter(t => t.state === st)) { const unlock = lockTask(t.id); try { fs.unlinkSync(taskFile(t.id)); event({ id: t.id, from: st, to: null, note: 'cleared (outbox folder kept)' }); gone.push(t.id); } finally { unlock(); } }
+    out({ cleared: gone.length, ids: gone, note: 'records removed; their outbox folders and files are kept' }); return 0;
+  }
+  if (sub === 'status') { const s = queueStatus(); if (a.json) out(s); else printStatus(s); return 0; }
+  if (sub === 'watch') {
+    const every = Number(a.every || 3) * 1000, end = a.for ? Date.now() + Number(a.for) * 1000 : Infinity;
+    while (Date.now() < end) { process.stdout.write('\x1b[2J\x1b[H'); console.log(`dw queue watch, ${new Date().toLocaleTimeString()} (Ctrl-C ends)\n`); printStatus(queueStatus()); await sleep(every); }
+    return 0;
+  }
+  throw new Error('dw queue list|show|add|edit|move|cancel|retry|clear|status|watch (dw --help)');
 }
 function health() {
   const h = readJson(Q.health);
@@ -703,11 +886,13 @@ async function main() {
   if (cmd === 'serve') return await serve(a);
   if (cmd === 'stop') { ensureQueue(); fs.writeFileSync(Q.stop, now()); console.log('stop asked; the service ends after the job it is submitting (jobs already with Dreamina are collected on the next start)'); return 0; }
   if (cmd === 'doctor') return await doctor();
+  if (cmd === 'queue') return await queueCmd(a);
   if (cmd === 'signin') return await signin();
   if (cmd === 'status') {
     const id = a._[1];
     if (!id) { const h = health(); console.log(JSON.stringify(h, null, 2)); return h.alive ? 0 : 1; }
-    console.log(JSON.stringify({ id, state: jobState(id), result: readJson(path.join(Q.outbox, id, 'result.json')) }, null, 2)); return 0;
+    ensureQueue(); migrate(); const t = readTask(id);
+    console.log(JSON.stringify({ id, state: t?.state || 'unknown', task: t ? brief(t) : null, result: readJson(path.join(Q.outbox, id, 'result.json')) }, null, 2)); return 0;
   }
   if (cmd === 'submit') {
     if (!a._[1]) throw new Error('dw submit <job.json>');

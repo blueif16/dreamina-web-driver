@@ -19,15 +19,18 @@ for yourself. If you use it, the risk to your account is yours.
 A background service (`dw serve`) starts Chrome without a window, on a Chrome profile that only this tool uses. You
 sign in to Dreamina in that profile once, by hand, and the profile remembers it.
 
-Jobs go into a queue folder. The service takes them in order and handles each one in two steps. First it opens the
-Dreamina page, picks the model and the settings, attaches your reference files, types the prompt and clicks
-Generate. Dreamina answers with a record id, which the service saves in the job's file, and the page is free again
-for the next job. Then, while Dreamina works, the service checks on each waiting job by loading that job's own
-session page and reading the result from it. When the result is there, it downloads the files and writes a
-`result.json` next to them. It never calls Dreamina's API on its own; it only reads what the page itself receives.
+Jobs wait in a queue, and each kind has its own: images in one, videos in the other. Each queue sends one job at a
+time, because Dreamina's unlimited plan will make an image and a video at once but refuses a second job of the same
+kind. A job goes through two steps. First the service opens the Dreamina page, picks the model and the settings,
+attaches your reference files, types the prompt and clicks Generate. Dreamina answers with a record id, which the
+service saves in the job's record, and the page is free again. Then, while Dreamina works, the service checks on
+the job by loading that job's own session page and reading the result from it. When the result is there, it
+downloads the files and writes a `result.json` next to them. It never calls Dreamina's API on its own; it only reads
+what the page itself receives.
 
-If the service stops or restarts in the middle, jobs that Dreamina already has are collected when it starts again.
-They aren't sent a second time. `dw status` lists them under `waiting_on_dreamina`.
+Every job has a record in `var/queue/tasks/`, and each change to a job adds one line to `var/queue/events.jsonl`. If
+the service stops or restarts in the middle, jobs that Dreamina already has are collected when it starts again.
+They aren't sent a second time.
 
 Before it clicks Generate, the service checks that the job will be free. The page's "Unlimited" switch has to be on
 and the price has to read 0. If either check fails, nothing is sent and the job fails with `not_free`. You can spend
@@ -65,8 +68,16 @@ should work on Windows, WSL and Linux. On WSL2 with Chrome on Windows, WSL has t
 | `dw wait id` | Waits for a job. Exits 0 when it is done, 1 when it failed and 2 on timeout |
 | `dw image --prompt-file p.txt --out dir` | Submits an image job, waits, and copies the files to `dir` |
 | `dw video --prompt-file p.txt --duration 8 --out dir` | The same for a video |
+| `dw queue status` | Shows what each kind's queue is running, what waits behind it, and the counts. `dw queue watch` keeps it on screen |
+| `dw queue list` / `dw queue show id` | Lists jobs (filter with `--state` and `--kind`), or shows one job's record |
+| `dw queue edit id --set key=value` | Changes a job that hasn't started yet, such as its prompt or duration |
+| `dw queue move id --to n` | Moves a job within its kind's queue. `--top` puts it first |
+| `dw queue cancel id` | Removes a waiting job. A job Dreamina already has keeps generating in your account, but the service stops collecting it |
+| `dw queue retry id` | Runs a failed, `not_free` or cancelled job again. A job that timed out is collected again, not sent again |
+| `dw queue clear --state done` | Deletes the records in that state. The output files stay |
 
-`dw --help` lists every option. `--dry-run` on `submit`, `image`, `video` and `serve` prints what would happen
+`dw queue add job.json` is the same as `dw submit`. Add `--json` to any `dw queue` command to get output a script
+can read. `dw --help` lists every option. `--dry-run` on `submit`, `image`, `video` and `serve` prints what would happen
 without doing it.
 
 ## The job file
@@ -101,9 +112,10 @@ id, every output with its size and SHA-1 hash, and when a job fails, the error a
   page, the jobs fail until that file is updated.
 - Which settings your plan makes free depends on your account. When this was written it was GPT Image 2.5 at 1K
   Medium and Seedance 2.0 at 720P. If yours are different, change `defaults` in `service.json`.
-- The unlimited plan runs one generation of each kind at a time, so an image can be made while a video is still
-  generating, but not two videos. When Dreamina says "You can run up to 1 generation at a time with unlimited
-  generations", the job goes back to its place in the queue and only jobs of that kind wait. Nothing fails.
+- Dreamina's unlimited plan makes an image and a video at the same time, but not two of the same kind. That's why
+  each kind has its own queue with one running slot (`max_running` in `service.json`). If Dreamina still says "You
+  can run up to 1 generation at a time with unlimited generations", for example because you started one by hand,
+  the job goes back to its place in its queue and waits. Nothing fails.
 - Before some video jobs, Dreamina asks you to agree that you hold the rights to what you upload. By default the job
   stops there and saves a screenshot of the question. The service will only click Agree for you if you set
   `accept_upload_acknowledgment` to `true` in `config/local.json`.

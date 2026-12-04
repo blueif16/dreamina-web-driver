@@ -40,5 +40,11 @@
       },
       "_duration_allowance": "Seedance 2.0's own allowance as the page gives it: the model list says 4s-15s and the slider's number box takes 4 to 15. A duration outside it fails before the page is touched; inside it, --duration N sets the slider to exactly N."
     }
-  }
+  },
+  "max_running": {
+    "image": 1,
+    "video": 1,
+    "default": 1
+  },
+  "_max_running": "One queue per kind, each with its own running slot. On the unlimited plan Dreamina refused a second image while one ran (\"You can run up to 1 generation at a time with unlimited generations\") but took an image while a video ran. A new kind gets its own queue with the default."
 }
