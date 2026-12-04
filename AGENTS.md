@@ -79,6 +79,7 @@ id=$(./dw submit job.json); ./dw wait "$id" --timeout 1800         # the same, a
 | `Community Guidelines`, `violates` | Dreamina's filter refused the prompt or the output | Change the prompt. Don't resubmit it unchanged |
 | `not found`, `not offered`, `settings button`, `selectors.json` | The page changed, or the setting doesn't exist for that model | Send the person the error and `before_submit.png` / `after.png` |
 | `no result within N min` | Dreamina was slow or stuck. The service has already retried | Look at `after.png` and `last_record.json`, then try once more |
+| `a browser that dw did not start answers on port` | Something else (another tool's Chrome, the person's browser) holds the port. dw left it alone | Don't close it. Set a free `port` in `config/local.json`, or ask the person |
 | `dw wait` exits 2 | Your wait timed out. The job may still be running | Run `./dw status <id>`; don't submit it again |
 
 Other screenshots in the job folder: `before_submit.png` is the page just before Generate, and `after.png` is the page

@@ -76,7 +76,7 @@ const L = loadLocal();
 const Q = {
   root: L.queue_dir, inbox: path.join(L.queue_dir, 'inbox'), running: path.join(L.queue_dir, 'running'),
   outbox: path.join(L.queue_dir, 'outbox'), done: path.join(L.queue_dir, 'done'), failed: path.join(L.queue_dir, 'failed'),
-  health: path.join(L.queue_dir, 'health.json'), lock: path.join(L.queue_dir, 'serve.lock'), stop: path.join(L.queue_dir, 'stop'),
+  health: path.join(L.queue_dir, 'health.json'), browser: path.join(L.queue_dir, 'browser.json'), lock: path.join(L.queue_dir, 'serve.lock'), stop: path.join(L.queue_dir, 'stop'),
 };
 const CDP = `http://localhost:${L.port}`;
 let PW;
@@ -111,6 +111,13 @@ function ensureQueue() { for (const d of [Q.inbox, Q.running, Q.outbox, Q.done, 
 async function cdpVersion() {
   try { const r = await fetch(`${CDP}/json/version`, { signal: AbortSignal.timeout(3000) }); return await r.json(); } catch { return null; }
 }
+// Ownership of the browser on the port. dw records the browser it starts (its DevTools id from /json/version) in
+// <queue_dir>/browser.json and drives, closes or attaches to a browser only when the id matches: anything else on the
+// port (another tool's Chrome, the person's own browser) is never touched. The check is one read of /json/version.
+class ForeignBrowser extends Error {}
+const wsPath = v => { try { return new URL(v.webSocketDebuggerUrl).pathname; } catch { return null; } };
+function isOwn(v) { const m = readJson(Q.browser); return !!(v && m && m.port === L.port && m.ws_path && m.ws_path === wsPath(v)); }
+const FOREIGN = () => `a browser that dw did not start answers on port ${L.port}; dw will not drive, close or attach to it. If it is this tool's own Chrome left from an older run, close it; otherwise set a free port in config/local.json`;
 class JobError extends Error { constructor(msg, { retry = false, next = '', reason = null, price = null } = {}) { super(msg); this.retry = retry; this.next = next; this.reason = reason; this.price = price; } }
 
 // ---------- the browser ----------
@@ -123,6 +130,7 @@ function chromeArgs(headless, url) {
   ];
 }
 async function startChrome(headless, url) {
+  if (await cdpVersion()) throw new ForeignBrowser(FOREIGN());
   const args = chromeArgs(headless, url);
   if (L.launch === 'wsl-windows') {
     const list = args.map(x => `'${x.replace(/'/g, "''")}'`).join(',');
@@ -131,11 +139,16 @@ async function startChrome(headless, url) {
   } else {
     cp.spawn(L.chrome_path, args, { detached: true, stdio: 'ignore' }).unref();
   }
-  for (let i = 0; i < 40; i++) { if (await cdpVersion()) return true; await sleep(500); }
+  for (let i = 0; i < 40; i++) {
+    const v = await cdpVersion();
+    if (v) { ensureQueue(); writeJson(Q.browser, { port: L.port, ws_path: wsPath(v), profile_dir: L.profile_dir, started: now() }); return true; }
+    await sleep(500);
+  }
   throw new Error(`Chrome did not answer on port ${L.port} within 20 s (path ${L.chrome_path}, launch ${L.launch})`);
 }
 async function closeChrome() {
   const v = await cdpVersion(); if (!v) return;
+  if (!isOwn(v)) throw new ForeignBrowser(FOREIGN());
   try {
     const ws = new WebSocket(v.webSocketDebuggerUrl);
     await new Promise(res => { ws.onopen = () => { ws.send(JSON.stringify({ id: 1, method: 'Browser.close' })); setTimeout(res, 500); }; ws.onerror = res; setTimeout(res, 3000); });
@@ -146,6 +159,7 @@ async function closeChrome() {
 // the page is given the ordinary Chrome agent of the same version.
 async function connect() {
   const v = await cdpVersion(); if (!v) throw new Error('no browser on port ' + L.port);
+  if (!isOwn(v)) throw new ForeignBrowser(FOREIGN());
   const browser = await playwright().chromium.connectOverCDP(CDP, { timeout: 30000 });
   const ctx = browser.contexts()[0];
   const page = ctx.pages().find(p => { try { return new URL(p.url()).hostname === SEL.host; } catch { return false; } }) || ctx.pages()[0] || await ctx.newPage();
@@ -398,6 +412,7 @@ async function serve(a) {
   if (a['dry-run']) { console.log(JSON.stringify({ would: 'serve', chrome: L.chrome_path, launch: L.launch, profile: L.profile_dir, port: L.port, queue: Q.root, accept_upload_acknowledgment: L.accept_upload_acknowledgment, headless: true }, null, 2)); return 0; }
   const held = readJson(Q.lock);
   if (held && pidAlive(held.pid)) { console.error(`dw: the service already runs (pid ${held.pid})`); return 1; }
+  { const v = await cdpVersion(); if (v && !isOwn(v)) { console.error('dw: ' + FOREIGN()); return 1; } }
   writeJson(Q.lock, { pid: process.pid, started: now() });
   try { fs.unlinkSync(Q.stop); } catch {}
   const H = { alive: true, pid: process.pid, started: now(), mode: 'none', signed_in: null, queue_length: 0, running: null,
@@ -438,7 +453,7 @@ async function serve(a) {
   while (!fs.existsSync(Q.stop)) {
     const next = fs.readdirSync(Q.inbox).filter(f => f.endsWith('.json')).map(f => ({ f, t: fs.statSync(path.join(Q.inbox, f)).mtimeMs })).sort((x, y) => x.t - y.t)[0];
     if (!next) {
-      try { await up(); } catch (e) { H.last_error = { time: now(), msg: e.message }; log('browser: ' + e.message); await sleep(15000); }
+      try { await up(); } catch (e) { H.last_error = { time: now(), msg: e.message }; if (e instanceof ForeignBrowser) H.needs = e.message; log('browser: ' + e.message); await sleep(15000); }
       await sleep(3000); continue;
     }
     const id = next.f.replace(/\.json$/, '');
@@ -458,7 +473,8 @@ async function serve(a) {
       } catch (e) {
         lastErr = e; log(`job ${id} attempt ${attempt} failed: ${e.message.split('\n')[0]}`);
         H.last_error = { time: now(), job: id, msg: e.message.split('\n')[0] };
-        if (!(e instanceof JobError) || e.retry) { await drop(); await closeChrome(); } else break;
+        if (e instanceof ForeignBrowser) { H.needs = e.message; break; }
+        if (!(e instanceof JobError) || e.retry) { await drop(); await closeChrome().catch(() => {}); } else break;
       }
     }
     const base = { id, kind: job.kind, job, prompt: job.prompt,
@@ -556,7 +572,8 @@ async function doctor() {
     add('plan', true, null, 'not re-checked while the service runs (it holds the page); every job records unlimited_offered and unlimited_used. To check the plan page by page: dw stop, dw doctor, dw serve');
   } else {
     const v = await cdpVersion();
-    if (v) {
+    if (v && !isOwn(v)) add('browser on port', false, FOREIGN(), `port ${L.port}: ${v.Browser || 'a browser'}, not started by dw`);
+    else if (v) {
       try {
         const c = await connect();
         const signed = await openHome(c.page, 'image');
@@ -589,6 +606,7 @@ async function signin() {
   // The one visible window, for the person to sign in. Ends when signed in or after signin_wait_min.
   if (health().alive) { console.error('dw: stop the service first (dw stop): it holds the profile'); return 1; }
   const v = await cdpVersion();
+  if (v && !isOwn(v)) { console.error('dw: ' + FOREIGN()); return 1; }
   if (v && /Headless/.test(v['User-Agent'] || '')) await closeChrome();
   if (!(await cdpVersion())) await startChrome(false, SEL.home);
   console.log('Dreamina\'s sign-in window is open; sign in there. Waiting at most ' + SVC.signin_wait_min + ' min.');
